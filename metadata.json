@@ -1,0 +1,6 @@
+{
+  "name": "Sector 09: Blackout Vault",
+  "description": "First-person 3D facility escape game with interactive drawers, tactical sidearm, power supply management, collectible keys, and pursuing shadow sentinels.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

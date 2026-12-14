@@ -818,4 +818,62 @@ test('10-player Become the Key mode unlocks all 6 bulkhead doors, triggers Heat-
   assert.equal(buildHudSnapshot(sim).outcome, 'victory');
 });
 
+test('Medkit pickup stores kit, [T] activates Trauma Shield & heals, and shielded survivor survives a Giant Key swipe', () => {
+  const sim = createInitialSimulation('playing', 1, 1);
+  const p = sim.players[0];
+  const bridgeMedkit = sim.loot.find((l) => l.id === 'loot-open-medkit-bridge');
+  assert.ok(bridgeMedkit, 'Bridge open Medkit should exist');
+
+  // Position player looking directly at the Bridge Medkit
+  p.x = bridgeMedkit.x;
+  p.z = bridgeMedkit.z + 1.4;
+  p.y = PLAYER_EYE_HEIGHT;
+  p.yaw = 0; // Facing -Z
+  p.pitch = Math.atan2(bridgeMedkit.y - p.y, 1.4);
+
+  const pickupEvents = stepSimulation(sim, neutralInput({ interactPressed: true }), 0.016);
+  assert.ok(pickupEvents.some((e) => e.type === 'pickup_medkit'), 'Should emit pickup_medkit event');
+  assert.equal(p.medkits, 1);
+  assert.equal(buildHudSnapshot(sim).medkits, 1);
+
+  // Activate Medkit [T] to enable 10s Trauma Shield
+  p.stamina = 40;
+  const shieldEvents = stepSimulation(sim, neutralInput({ useMedkitPressed: true }), 0.016);
+  assert.ok(shieldEvents.some((e) => e.type === 'use_medkit'), 'Should emit use_medkit event');
+  assert.equal(p.medkits, 0);
+  assert.equal(p.stamina, 100);
+  assert.ok(p.medkitShieldTimer > 9.5, 'Trauma Shield should activate for 10s');
+  assert.ok(buildHudSnapshot(sim).medkitShieldSeconds >= 9);
+
+  // Simulate Giant Key-Face windup landing a hit while Trauma Shield is active
+  const chaser = sim.chasers[0];
+  chaser.state = 'windup';
+  chaser.stateTimer = 0.01;
+  chaser.x = p.x;
+  chaser.z = p.z - 1.5;
+
+  const hitEvents = stepSimulation(sim, neutralInput(), 0.03);
+  assert.ok(hitEvents.some((e) => e.type === 'player_hurt' && e.amount === 55), 'Shielded hit deals 55 non-lethal damage');
+  assert.equal(p.alive, true, 'Trauma Shield prevents 1-shot death');
+  assert.equal(p.hp, 45);
+  assert.equal(p.medkitShieldTimer, 0, 'Trauma Shield is consumed on hit');
+  assert.equal(chaser.state, 'stunned', 'Chaser is staggered by Trauma Shield');
+
+  // Clear hitstop stun pause before picking up second Medkit
+  sim.hitstopTimer = 0;
+
+  // Collect another Medkit while injured (<55 HP) -> auto-applies emergency heal +60 HP
+  const medbayMedkit = sim.loot.find((l) => l.id === 'loot-open-medkit-medbay');
+  assert.ok(medbayMedkit);
+  p.x = medbayMedkit.x;
+  p.z = medbayMedkit.z + 1.3;
+  p.yaw = 0;
+  p.pitch = Math.atan2(medbayMedkit.y - p.y, 1.3);
+  const autoHealEvents = stepSimulation(sim, neutralInput({ interactPressed: true }), 0.016);
+  assert.ok(autoHealEvents.some((e) => e.type === 'use_medkit'));
+  assert.equal(p.hp, 100);
+  assert.ok(p.medkitShieldTimer > 9.5);
+});
+
+
 

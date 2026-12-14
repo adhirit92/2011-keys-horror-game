@@ -81,6 +81,7 @@ import {
   type VrControllerSnapshot,
   type VrHandPoseState,
 } from './vrControls';
+import { isCoarseTouchDevice } from './mobileControls';
 import type {
   ChapterId,
   GamePhase,
@@ -177,12 +178,20 @@ const HorrorGradeShader = {
 
       // Subtle micro-grain (HDR-safe, clamped below extreme specular overflow)
       float grain = fract(sin(dot(vUv * (uTime * 17.0 + 131.0), vec2(12.9898, 78.233))) * 43758.5453);
-      col = clamp(col + (grain - 0.5) * (0.005 + uDanger * 0.008), 0.0, 12.0);
+      col = clamp(col + (grain - 0.5) * (0.004 + uDanger * 0.008), 0.0, 12.0);
+
+      // Filmic dark-steel shadow contrast (preserves neutral pure-white flashlight highlights)
+      float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      float shadowMask = 1.0 - smoothstep(0.02, 0.36, lum);
+      col *= mix(vec3(1.0), vec3(0.92, 0.97, 1.06), shadowMask * 0.45);
+      vec3 shaped = col / (1.0 + col);
+      vec3 contrastCol = shaped * shaped * (3.0 - 2.0 * shaped);
+      col = mix(col, contrastCol * (1.0 + col) * 1.04, smoothstep(0.0, 0.5, lum) * 0.14);
 
       // Horror edge vignette (edge0 < edge1 guaranteed per GLSL ES spec)
-      float vig = 1.0 - smoothstep(0.24, 0.90 - uDanger * 0.14, dist);
-      vec3 vigTint = mix(vec3(0.004, 0.006, 0.012), vec3(0.18, 0.015, 0.02), uDanger);
-      col = mix(vigTint, col, mix(0.48, 1.0, vig));
+      float vig = 1.0 - smoothstep(0.26, 0.92 - uDanger * 0.14, dist);
+      vec3 vigTint = mix(vec3(0.003, 0.005, 0.011), vec3(0.18, 0.015, 0.02), uDanger);
+      col = mix(vigTint, col, mix(0.52, 1.0, vig));
 
       gl_FragColor = vec4(max(col, 0.0), 1.0);
     }
@@ -403,6 +412,7 @@ export class GameEngine {
   private pendingGrab = [false, false, false, false];
   private pendingRedHand = [false, false, false, false];
   private pendingReloadBattery = [false, false, false, false];
+  private pendingUseMedkit = [false, false, false, false];
   private pendingToggleFlashlight = [false, false, false, false];
   private pendingSneakToggle = [false, false, false, false];
   private pendingEquipSlot: (1 | 2 | 3 | 4 | 5 | null)[] = [null, null, null, null];
@@ -431,6 +441,10 @@ export class GameEngine {
   private vrHandDeltaY = 0;
   private hasLastPointer = false;
   private onVrFreeHandChange: ((active: boolean) => void) | null = null;
+  private touchForward = 0;
+  private touchStrafe = 0;
+  private touchSprintHeld = false;
+  private touchSneakHeld = false;
 
   constructor(
     container: HTMLElement,
@@ -459,7 +473,7 @@ export class GameEngine {
     this.renderer.xr.enabled = true;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.02;
+    this.renderer.toneMappingExposure = 1.08;
     this.renderer.shadowMap.enabled = !this.isSoftwareGl && this.settings.graphicsQuality === 'high';
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.setClearColor(0x02040a, 1);
@@ -477,13 +491,13 @@ export class GameEngine {
     this.shipFog = new THREE.FogExp2(0x02040a, 0.019);
     this.scene.fog = this.shipFog;
 
-    // Smooth dark starship ambient reflection dome (eliminates harsh studio-lightbox reflections)
+    // Smooth dark starship ambient reflection dome with crisp overhead steel rim specular
     const envScene = new THREE.Scene();
-    envScene.background = new THREE.Color(0x0b1220);
-    const envHemi = new THREE.HemisphereLight(0x334155, 0x050811, 1.15);
+    envScene.background = new THREE.Color(0x0d1526);
+    const envHemi = new THREE.HemisphereLight(0x475569, 0x060b14, 1.35);
     envScene.add(envHemi);
     const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.staticEnvTex = pmrem.fromScene(envScene, 0.08).texture;
+    this.staticEnvTex = pmrem.fromScene(envScene, 0.07).texture;
     this.scene.environment = this.staticEnvTex;
     pmrem.dispose();
 
@@ -519,12 +533,20 @@ export class GameEngine {
   }
 
   private loadPersistedSettings(): GameSettings {
+    const touchDetected =
+      typeof window !== 'undefined' &&
+      isCoarseTouchDevice(
+        'ontouchstart' in window,
+        typeof navigator !== 'undefined' ? navigator.maxTouchPoints || 0 : 0,
+        Boolean(window.matchMedia?.('(pointer: coarse)')?.matches),
+      );
     const defaults: GameSettings = {
       graphicsQuality: this.isSoftwareGl ? 'low' : 'high',
       rayTracing: false,
       fpsLimit: 60,
       resolutionScale: 1.0,
-      platformMode: 'pc',
+      platformMode: touchDetected ? 'mobile' : 'pc',
+      touchControls: touchDetected,
       fov: 72,
       masterVolume: 0.85,
       sfxVolume: 0.9,
@@ -535,12 +557,23 @@ export class GameEngine {
       const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
       if (!raw) return defaults;
       const parsed = JSON.parse(raw) as Partial<GameSettings>;
+      const platformMode =
+        parsed.platformMode === 'vr' ||
+        parsed.platformMode === 'console' ||
+        parsed.platformMode === 'mobile' ||
+        parsed.platformMode === 'pc'
+          ? parsed.platformMode
+          : defaults.platformMode;
       return {
         graphicsQuality: parsed.graphicsQuality === 'low' || parsed.graphicsQuality === 'high' ? parsed.graphicsQuality : defaults.graphicsQuality,
         rayTracing: Boolean(parsed.rayTracing),
         fpsLimit: parsed.fpsLimit === 30 || parsed.fpsLimit === 60 || parsed.fpsLimit === 120 || parsed.fpsLimit === 0 ? parsed.fpsLimit : 60,
         resolutionScale: parsed.resolutionScale === 0.5 || parsed.resolutionScale === 0.75 || parsed.resolutionScale === 1.0 || parsed.resolutionScale === 1.5 ? parsed.resolutionScale : 1.0,
-        platformMode: parsed.platformMode === 'vr' || parsed.platformMode === 'console' || parsed.platformMode === 'pc' ? parsed.platformMode : 'pc',
+        platformMode,
+        touchControls:
+          typeof parsed.touchControls === 'boolean'
+            ? parsed.touchControls
+            : platformMode === 'mobile' || touchDetected,
         fov: typeof parsed.fov === 'number' && parsed.fov >= 60 && parsed.fov <= 105 ? parsed.fov : 72,
         masterVolume: typeof parsed.masterVolume === 'number' ? Math.max(0, Math.min(1, parsed.masterVolume)) : defaults.masterVolume,
         sfxVolume: typeof parsed.sfxVolume === 'number' ? Math.max(0, Math.min(1, parsed.sfxVolume)) : defaults.sfxVolume,
@@ -557,9 +590,9 @@ export class GameEngine {
     this.renderPass = new RenderPass(this.scene, this.playerRigs[0].camera);
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(width, height),
-      0.18,
-      0.38,
-      1.42,
+      0.24,
+      0.44,
+      1.28,
     );
     this.gradePass = new ShaderPass(HorrorGradeShader);
     const outputPass = new OutputPass();
@@ -602,7 +635,18 @@ export class GameEngine {
   }
 
   public updateSettings(patch: Partial<GameSettings>): GameSettings {
-    this.settings = { ...this.settings, ...patch };
+    const nextPatch = { ...patch };
+    if (patch.platformMode === 'mobile' && patch.touchControls === undefined) {
+      nextPatch.touchControls = true;
+    } else if (
+      patch.platformMode &&
+      patch.platformMode !== 'mobile' &&
+      patch.touchControls === undefined &&
+      this.settings.platformMode === 'mobile'
+    ) {
+      nextPatch.touchControls = false;
+    }
+    this.settings = { ...this.settings, ...nextPatch };
     try {
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(this.settings));
     } catch {
@@ -942,15 +986,15 @@ export class GameEngine {
     const floorMat = new THREE.MeshStandardMaterial({
       map: this.textures.floorAlbedo,
       bumpMap: this.textures.floorBump,
-      bumpScale: 0.032,
+      bumpScale: 0.048,
       roughnessMap: this.textures.floorRoughness,
       emissiveMap: this.textures.floorEmissive,
       emissive: new THREE.Color(0xffffff),
-      emissiveIntensity: 0.09,
+      emissiveIntensity: 0.11,
       color: 0xffffff,
-      roughness: 0.92,
-      metalness: 0.16,
-      envMapIntensity: 0.2,
+      roughness: 0.86,
+      metalness: 0.22,
+      envMapIntensity: 0.34,
     });
     const floor = new THREE.Mesh(floorGeo, floorMat);
     floor.rotation.x = -Math.PI / 2;
@@ -1109,15 +1153,15 @@ export class GameEngine {
     const wallMat = new THREE.MeshStandardMaterial({
       map: this.textures.wallAlbedo,
       bumpMap: this.textures.wallBump,
-      bumpScale: 0.04,
+      bumpScale: 0.056,
       roughnessMap: this.textures.wallRoughness,
       emissiveMap: this.textures.wallEmissive,
       emissive: new THREE.Color(0xffffff),
-      emissiveIntensity: 0.24,
+      emissiveIntensity: 0.26,
       color: 0xffffff,
-      roughness: 0.9,
-      metalness: 0.18,
-      envMapIntensity: 0.22,
+      roughness: 0.84,
+      metalness: 0.24,
+      envMapIntensity: 0.36,
     });
     const skirtMat = new THREE.MeshStandardMaterial({
       color: 0x0b1220,
@@ -1383,7 +1427,9 @@ export class GameEngine {
             ? 0xa855f7
             : item.type === 'railgun'
               ? 0x10b981
-              : 0x38bdf8;
+              : item.type === 'medkit'
+                ? 0xef4444
+                : 0x38bdf8;
       const ring = new THREE.Mesh(
         new THREE.TorusGeometry(0.45, 0.035, 8, 24),
         new THREE.MeshBasicMaterial({ color: accentColor }),
@@ -1605,6 +1651,9 @@ export class GameEngine {
         this.spawnBurst(ev.x ?? 0, ev.y ?? 3.5, ev.z ?? 0, 0xf59e0b, 18);
       } else if (ev.type === 'pickup_battery' || ev.type === 'battery_reload' || ev.type === 'charge_flashlight') {
         this.spawnBurst(ev.x ?? 0, ev.y ?? 1, ev.z ?? 0, 0x10b981, 14);
+      } else if (ev.type === 'pickup_medkit' || ev.type === 'use_medkit') {
+        this.spawnBurst(ev.x ?? 0, ev.y ?? 1, ev.z ?? 0, 0x34d399, 12);
+        this.spawnBurst(ev.x ?? 0, ev.y ?? 1.1, ev.z ?? 0, 0xef4444, 8);
       } else if (ev.type === 'task_complete' || ev.type === 'exit_unlocked') {
         this.spawnBurst(ev.x ?? 0, ev.y ?? 1.4, ev.z ?? 0, 0x06b6d4, 18);
       } else if (ev.type === 'chaser_hit') {
@@ -1698,6 +1747,10 @@ export class GameEngine {
     this.vrHandDeltaX = 0;
     this.vrHandDeltaY = 0;
     this.hasLastPointer = false;
+    this.touchForward = 0;
+    this.touchStrafe = 0;
+    this.touchSprintHeld = false;
+    this.touchSneakHeld = false;
   };
 
   private onVisibilityChange = (): void => {
@@ -1708,6 +1761,10 @@ export class GameEngine {
       this.vrHandDeltaX = 0;
       this.vrHandDeltaY = 0;
       this.hasLastPointer = false;
+      this.touchForward = 0;
+      this.touchStrafe = 0;
+      this.touchSprintHeld = false;
+      this.touchSneakHeld = false;
     }
   };
 
@@ -1771,6 +1828,7 @@ export class GameEngine {
         if (code === 'KeyF' || code === 'KeyY') this.pendingToggleFlashlight[0] = true;
         if (code === 'KeyZ') this.toggleVrFreeHandMode();
         if (code === 'KeyR') this.pendingReloadBattery[0] = true;
+        if (code === 'KeyT') this.pendingUseMedkit[0] = true;
         if (code === 'KeyC') this.pendingSneakToggle[0] = true;
         if (code === 'KeyL') this.pendingToggleLights = true;
         if (code === 'KeyQ') {
@@ -1802,6 +1860,7 @@ export class GameEngine {
         if (code === 'KeyF') this.pendingShoot[0] = true;
         if (code === 'KeyG') this.pendingGrab[0] = true;
         if (code === 'KeyC') this.pendingToggleFlashlight[0] = true;
+        if (code === 'KeyT') this.pendingUseMedkit[0] = true;
         if (code === 'KeyZ') this.pendingSneakToggle[0] = true;
         if (code === 'Digit1') this.pendingEquipSlot[0] = 1;
         if (code === 'Digit2') this.pendingEquipSlot[0] = 2;
@@ -1858,7 +1917,12 @@ export class GameEngine {
       this.lastPointerY = e.clientY;
       this.hasLastPointer = true;
 
-      if (!this.isSoftwareGl && document.pointerLockElement !== this.renderer.domElement) {
+      if (
+        !this.isSoftwareGl &&
+        this.settings.platformMode !== 'mobile' &&
+        !this.settings.touchControls &&
+        document.pointerLockElement !== this.renderer.domElement
+      ) {
         this.renderer.domElement.requestPointerLock?.();
       }
 
@@ -2183,6 +2247,53 @@ export class GameEngine {
     }
   }
 
+  public setTouchMove(forward: number, strafe: number, sprintHeld = false, sneakHeld = false): void {
+    this.touchForward = Math.max(-1, Math.min(1, forward));
+    this.touchStrafe = Math.max(-1, Math.min(1, strafe));
+    this.touchSprintHeld = sprintHeld;
+    this.touchSneakHeld = sneakHeld;
+  }
+
+  public addTouchLookDelta(turnDelta: number, pitchDelta: number): void {
+    this.accumTurnDelta += turnDelta;
+    this.accumPitchDelta += pitchDelta;
+  }
+
+  public triggerPrimaryAction(playerIdx = 0): void {
+    this.audio.unlock();
+    const p = this.sim.players[playerIdx];
+    if (!p) return;
+    if (p.isKeyHunter || (p.hasGun && p.activeSlot >= 2)) {
+      this.pendingShoot[playerIdx] = true;
+    } else {
+      this.pendingGrab[playerIdx] = true;
+    }
+  }
+
+  public triggerReloadBattery(playerIdx = 0): void {
+    this.audio.unlock();
+    if (playerIdx >= 0 && playerIdx < MAX_PLAYERS) {
+      this.pendingReloadBattery[playerIdx] = true;
+    }
+  }
+
+  public triggerUseMedkit(playerIdx = 0): void {
+    this.audio.unlock();
+    if (playerIdx >= 0 && playerIdx < MAX_PLAYERS) {
+      this.pendingUseMedkit[playerIdx] = true;
+    }
+  }
+
+  public cycleWeaponSlot(playerIdx = 0, delta = 1): void {
+    this.audio.unlock();
+    const p = this.sim.players[playerIdx];
+    if (!p) return;
+    const slots: (1 | 2 | 3 | 4 | 5)[] = [1];
+    for (const wk of p.weaponsUnlocked) slots.push(WEAPON_DEFS[wk].slot);
+    const cur = slots.indexOf(p.activeSlot);
+    this.pendingEquipSlot[playerIdx] = slots[(cur + delta + slots.length) % slots.length];
+  }
+
   public setRemotePeers(peers: RemotePeerView[]): void {
     this.remotePeers = peers;
   }
@@ -2302,6 +2413,7 @@ export class GameEngine {
       let interactPressed = this.pendingInteract[i];
       let shootPressed = this.pendingShoot[i];
       const reloadBatteryPressed = this.pendingReloadBattery[i];
+      const useMedkitPressed = this.pendingUseMedkit[i];
       let toggleFlashlightPressed = this.pendingToggleFlashlight[i];
       let equipSlot = this.pendingEquipSlot[i];
 
@@ -2328,6 +2440,10 @@ export class GameEngine {
             this.accumTurnDelta;
           pitchDelta = this.accumPitchDelta;
         }
+        forward = Math.max(-1, Math.min(1, forward + this.touchForward));
+        strafe = Math.max(-1, Math.min(1, strafe + this.touchStrafe));
+        if (this.touchSprintHeld) sprintHeld = true;
+        if (this.touchSneakHeld) sneakHeld = true;
       } else if (i === 1) {
         forward = (this.keys.has('KeyI') ? 1 : 0) - (this.keys.has('KeyK') ? 1 : 0);
         strafe = (this.keys.has('KeyL') ? 1 : 0) - (this.keys.has('KeyJ') ? 1 : 0);
@@ -2594,6 +2710,7 @@ export class GameEngine {
         grabPressed: this.pendingGrab[i],
         redHandPressed: this.pendingRedHand[i],
         reloadBatteryPressed,
+        useMedkitPressed,
         toggleLightsPressed: i === 0 ? this.pendingToggleLights : false,
         lightsOnShortcut: i === 0 ? this.pendingLightsOn : false,
         lightsOffShortcut: i === 0 ? this.pendingLightsOff : false,
@@ -2672,6 +2789,7 @@ export class GameEngine {
           grabPressed: isFirst ? g.grabPressed : false,
           redHandPressed: isFirst ? g.redHandPressed : false,
           reloadBatteryPressed: isFirst ? g.reloadBatteryPressed : false,
+          useMedkitPressed: isFirst ? g.useMedkitPressed : false,
           toggleLightsPressed: isFirst ? g.toggleLightsPressed : false,
           lightsOnShortcut: isFirst ? g.lightsOnShortcut : false,
           lightsOffShortcut: isFirst ? g.lightsOffShortcut : false,
@@ -2690,6 +2808,7 @@ export class GameEngine {
         this.pendingGrab[i] = false;
         this.pendingRedHand[i] = false;
         this.pendingReloadBattery[i] = false;
+        this.pendingUseMedkit[i] = false;
         this.pendingToggleFlashlight[i] = false;
         this.pendingSneakToggle[i] = false;
         this.pendingEquipSlot[i] = null;
@@ -3016,16 +3135,17 @@ export class GameEngine {
     this.shipFog.color.copy(baseBg);
     this.hemiLight.color.setHex(lightsTarget ? 0x94a3b8 : 0x475569).lerp(roomAccent, 0.15);
 
-    const targetEnv = lightsTarget ? 0.13 : isTitle ? 0.07 : 0.032;
+    const isHighFx = this.settings.graphicsQuality === 'high' && !this.isSoftwareGl;
+    const targetEnv = lightsTarget ? (isHighFx ? 0.16 : 0.13) : isTitle ? 0.095 : isHighFx ? 0.052 : 0.032;
     this.scene.environmentIntensity += (targetEnv - this.scene.environmentIntensity) * (1 - Math.exp(-8 * dt));
 
     const currentHemi = this.hemiLight.intensity;
-    const targetHemi = lightsTarget ? 0.22 : isTitle ? 0.11 : 0.045;
+    const targetHemi = lightsTarget ? 0.24 : isTitle ? 0.12 : 0.055;
     this.hemiLight.intensity = currentHemi + (targetHemi - currentHemi) * (1 - Math.exp(-8 * dt));
 
-    const targetDir = lightsTarget ? 0.18 : isTitle ? 0.09 : 0.025;
+    const targetDir = lightsTarget ? 0.2 : isTitle ? 0.1 : 0.03;
     this.roomDirLight.intensity += (targetDir - this.roomDirLight.intensity) * (1 - Math.exp(-8 * dt));
-    const shadowsEnabled = !this.isSoftwareGl && this.settings.graphicsQuality === 'high';
+    const shadowsEnabled = isHighFx;
     if (shadowsEnabled) {
       this.roomDirLight.castShadow = Boolean(lightsTarget || isTitle);
     } else {

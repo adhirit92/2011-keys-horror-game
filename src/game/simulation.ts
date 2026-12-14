@@ -216,6 +216,8 @@ function createPlayerState(
     flashlightOn: true,
     battery: 100,
     batteries: 1,
+    medkits: isKeyHunter ? 0 : startChapter > 1 || armedSurvivor ? 1 : 0,
+    medkitShieldTimer: 0,
     hoverTarget: null,
     statusBanner: '',
     statusBannerTimer: 0,
@@ -664,6 +666,8 @@ function getLootSublabel(item: LootItem): string {
       return 'Equips Ion Railcannon · Press [5] · High-energy instant KO';
     case 'battery':
       return 'Adds +1 Battery Pack (+60% Flashlight Charge)';
+    case 'medkit':
+      return 'Adds +1 Medkit · [T] heals +60 HP & activates 10s Trauma Shield';
     case 'ammo':
       return 'Reloads +8 Energy Rounds';
     case 'fuse':
@@ -1594,6 +1598,7 @@ const NEUTRAL_INPUT: SimInput = {
   grabPressed: false,
   redHandPressed: false,
   reloadBatteryPressed: false,
+  useMedkitPressed: false,
   toggleLightsPressed: false,
   lightsOnShortcut: false,
   lightsOffShortcut: false,
@@ -1632,6 +1637,7 @@ export function stepSimulationMulti(
     p.recoil = Math.max(0, p.recoil - dt * 5.5);
     p.fireCooldown = Math.max(0, p.fireCooldown - dt);
     p.invulnTimer = Math.max(0, p.invulnTimer - dt);
+    p.medkitShieldTimer = Math.max(0, p.medkitShieldTimer - dt);
     p.handReachTimer = Math.max(0, p.handReachTimer - dt);
     p.keySenseCooldown = Math.max(0, p.keySenseCooldown - dt);
     p.keySenseActiveTimer = Math.max(0, p.keySenseActiveTimer - dt);
@@ -1852,6 +1858,21 @@ export function stepSimulationMulti(
       p.statusBanner = `Battery loaded (${Math.round(p.battery)}%)`;
       p.statusBannerTimer = 2.4;
       events.push({ type: 'battery_reload', x: p.x, y: p.y, z: p.z });
+    }
+
+    if (inp.useMedkitPressed && !p.isKeyHunter) {
+      if (p.medkits <= 0) {
+        p.statusBanner = 'No Medkits left! Grab white Bio-Medkit cases in Bridge or Medbay.';
+        p.statusBannerTimer = 2.8;
+      } else if (p.hp < p.maxHp || p.medkitShieldTimer <= 0 || p.stamina < 95) {
+        p.medkits -= 1;
+        p.hp = Math.min(p.maxHp, p.hp + 60);
+        p.stamina = 100;
+        p.medkitShieldTimer = 10.0;
+        p.statusBanner = `Medkit applied! ${Math.round(p.hp)}/${p.maxHp} HP · 10s Trauma Shield active`;
+        p.statusBannerTimer = 3.4;
+        events.push({ type: 'use_medkit', x: p.x, y: p.y, z: p.z, amount: 60 });
+      }
     }
 
     if (inp.toggleFlashlightPressed && !p.hidingSpotId) {
@@ -2079,6 +2100,17 @@ export function stepSimulationMulti(
           const d = Math.hypot(other.x - p.x, other.z - p.z);
           const fwdDot = ((other.x - p.x) / (d || 1)) * dir.x + ((other.z - p.z) / (d || 1)) * dir.z;
           if (d <= 2.95 && (fwdDot > 0.22 || d <= 1.75)) {
+            if (other.medkitShieldTimer > 0) {
+              other.medkitShieldTimer = 0;
+              other.hp = Math.max(25, other.hp - 55);
+              other.invulnTimer = 1.6;
+              other.trauma = 0.85;
+              state.trauma = 0.65;
+              other.statusBanner = `Trauma Shield absorbed lunge (${Math.round(other.hp)} HP left)!`;
+              other.statusBannerTimer = 3.6;
+              events.push({ type: 'player_hurt', x: other.x, y: 1.3, z: other.z, amount: 55 });
+              continue;
+            }
             other.hp = 0;
             other.alive = false;
             other.flashlightOn = false;
@@ -2367,6 +2399,24 @@ export function stepSimulationMulti(
             state.statusBanner = `${p.name} collected a Flashlight Battery!`;
             state.statusBannerTimer = 3.0;
             events.push({ type: 'pickup_battery', x: pos.x, y: pos.y, z: pos.z, amount: 1 });
+          } else if (item.type === 'medkit') {
+            if (p.hp < 55) {
+              p.hp = Math.min(p.maxHp, p.hp + 60);
+              p.stamina = 100;
+              p.medkitShieldTimer = 10.0;
+              p.statusBanner = `Emergency Medkit applied! (${Math.round(p.hp)} HP · 10s Trauma Shield)`;
+              p.statusBannerTimer = 3.2;
+              state.statusBanner = `${p.name} used an Emergency Bio-Medkit!`;
+              state.statusBannerTimer = 3.0;
+              events.push({ type: 'use_medkit', x: pos.x, y: pos.y, z: pos.z, amount: 60 });
+            } else {
+              p.medkits += 1;
+              p.statusBanner = `+1 Bio-Medkit (${p.medkits} held · [T] to Heal & Trauma Shield)`;
+              p.statusBannerTimer = 3.2;
+              state.statusBanner = `${p.name} collected a Bio-Medkit!`;
+              state.statusBannerTimer = 3.0;
+              events.push({ type: 'pickup_medkit', x: pos.x, y: pos.y, z: pos.z, amount: 1 });
+            }
           } else if (item.type === 'ammo') {
             p.ammo = Math.min(p.maxAmmo, p.ammo + 8);
             p.statusBanner = '+8 Energy Rounds';
@@ -2748,6 +2798,28 @@ export function stepSimulationMulti(
       }
       if (chaser.stateTimer <= 0) {
         if (targetPlayer && distToPlayer <= 2.35 && targetPlayer.invulnTimer <= 0 && targetPlayer.alive && !targetPlayer.hidingSpotId) {
+          if (targetPlayer.medkitShieldTimer > 0) {
+            targetPlayer.medkitShieldTimer = 0;
+            targetPlayer.hp = Math.max(25, targetPlayer.hp - 55);
+            targetPlayer.invulnTimer = 1.6;
+            targetPlayer.trauma = 0.85;
+            state.trauma = 0.72;
+            state.hitstopTimer = 0.05;
+            chaser.stunTimer = 1.4;
+            chaser.state = 'stunned';
+            targetPlayer.statusBanner = `Medkit Trauma Shield saved you (${Math.round(targetPlayer.hp)} HP left)! Press [T] to heal!`;
+            targetPlayer.statusBannerTimer = 4.2;
+            state.statusBanner = `${targetPlayer.name}'s Medkit Trauma Shield deflected a lethal swipe!`;
+            state.statusBannerTimer = 3.5;
+            events.push({
+              type: 'player_hurt',
+              x: targetPlayer.x,
+              y: 1.3,
+              z: targetPlayer.z,
+              amount: 55,
+            });
+            continue;
+          }
           targetPlayer.hp = 0;
           targetPlayer.alive = false;
           targetPlayer.flashlightOn = false;
@@ -3063,6 +3135,8 @@ export function buildHudSnapshot(state: SimulationState): HudSnapshot {
       flashlightOn: p.flashlightOn,
       battery: Math.round(p.battery),
       batteries: p.batteries,
+      medkits: p.medkits,
+      medkitShieldSeconds: Math.ceil(p.medkitShieldTimer),
       hasHands: p.hasHands,
       grabbedPropLabel: heldProp?.label ?? null,
       hasGun: p.hasGun,
@@ -3182,6 +3256,8 @@ export function buildHudSnapshot(state: SimulationState): HudSnapshot {
     powerSupply: Math.round(state.powerSupply),
     battery: p1.battery,
     batteries: p1.batteries,
+    medkits: p1.medkits,
+    medkitShieldSeconds: p1.medkitShieldSeconds,
     roomLightsOn: state.roomLightsOn,
     flashlightOn: p1.flashlightOn,
     hasGun: p1.hasGun,

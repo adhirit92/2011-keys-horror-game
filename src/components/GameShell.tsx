@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Archive,
   BookOpen,
   Compass,
   Cpu,
@@ -11,6 +12,7 @@ import {
   Glasses,
   Globe,
   HardDrive,
+  HeartPulse,
   Laptop,
   Mic,
   MicOff,
@@ -59,7 +61,9 @@ import type {
   WeaponKind,
 } from '../game/types';
 import { OnlineClient, type OnlineStatus } from '../net/OnlineClient';
+import { PLATFORM_CONTROL_TABLE } from '../game/mobileControls';
 import { AmongUsTaskModal } from './AmongUsTasks';
+import { MobileTouchControls } from './MobileTouchControls';
 import {
   BatteryIcon,
   BulbIcon,
@@ -80,7 +84,7 @@ import { OfflineIndicator, PWAInstallButton } from './usePWAInstall';
 const PLAYER_KEY_HINTS: Record<number, { interactKey: string; controls: string }> = {
   0: {
     interactKey: 'E',
-    controls: 'WASD Move · Shift Sprint · C Sneak · Click/G Bare Hands · E Act · F Torch',
+    controls: 'WASD Move · Shift Sprint · C Sneak · Click/G Hands · E Act · T Medkit · F Torch',
   },
   1: { interactKey: 'H', controls: 'IJKL Move · U/O Turn · H Act · Y Shoot · N Torch' },
   2: { interactKey: ' / ', controls: 'Arrows Move · ,/. Turn · / Act · \' Shoot · RShift Torch' },
@@ -181,6 +185,8 @@ function makeDefaultPlayerHud(index: number): PlayerHudSnapshot {
     flashlightOn: true,
     battery: 100,
     batteries: 1,
+    medkits: 0,
+    medkitShieldSeconds: 0,
     hasHands: true,
     grabbedPropLabel: null,
     hasGun: false,
@@ -488,6 +494,7 @@ export function GameShell() {
     fpsLimit: 60,
     resolutionScale: 1.0,
     platformMode: 'pc',
+    touchControls: false,
     fov: 72,
     masterVolume: 0.85,
     sfxVolume: 0.9,
@@ -562,6 +569,8 @@ export function GameShell() {
       powerSupply: 100,
       battery: 100,
       batteries: 1,
+      medkits: 0,
+      medkitShieldSeconds: 0,
       roomLightsOn: false,
       flashlightOn: true,
       hasGun: ch > 1,
@@ -1556,6 +1565,10 @@ export function GameShell() {
                 <span>
                   L-Stick / WASD Move · R-Stick / Mouse Turn · Y / F Torch · Z / R-Drag Move Hands · E / X / A Act · Trigger / Click Grab &amp; Fire
                 </span>
+              ) : settings.platformMode === 'mobile' ? (
+                <span>
+                  Left Stick Move · Drag Right Screen Look · Grab/Fire · Act Door/Climb · Torch · Sneak · Sprint · Swap · Tap Weapon Slot
+                </span>
               ) : (
                 <span>
                   WASD Move · Shift Sprint · C Sneak · [1] Bare Hands · [2–5] Guns / Q Cycle · E Act · F / Y Torch · V Voice
@@ -1618,7 +1631,7 @@ export function GameShell() {
       {phase === 'playing' && hud.localSplitCount === 1 && (
         <div className="fixed inset-0 z-10 pointer-events-none">
           {/* ALWAYS-VISIBLE TOP CENTER STARSHIP DECK MAP + ESCAPE GUIDE VANCE TRACKER */}
-          <div className="absolute top-3 left-1/2 -translate-x-1/2 pointer-events-none flex flex-col items-center gap-1.5">
+          <div className="hidden lg:flex absolute top-3 left-1/2 -translate-x-1/2 pointer-events-none flex-col items-center gap-1.5">
             <StarshipTopMap hud={hud} onlineStatus={onlineStatus} />
 
             {/* Escape Guide Commander Vance Guidance Pill */}
@@ -1689,17 +1702,17 @@ export function GameShell() {
                 </div>
               </div>
             ) : (
-              <div className="flex items-center gap-3.5 px-3.5 py-2 rounded-md bg-[#080d1a]/92 border border-sky-500/35 shadow-lg">
+              <div className="flex items-center gap-1.5 sm:gap-3.5 px-2 sm:px-3.5 py-1.5 sm:py-2 rounded-md bg-[#080d1a]/92 border border-sky-500/35 shadow-lg">
                 {/* Flashlight Battery */}
-                <div className="min-w-[122px]">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <span className="inline-flex items-center gap-1 text-[10px] font-mono-tabular uppercase tracking-wider text-slate-400">
+                <div className="min-w-[44px] sm:min-w-[122px]">
+                  <div className="flex items-baseline justify-between gap-1 sm:gap-2">
+                    <span className="inline-flex items-center gap-1 text-[9.5px] sm:text-[10px] font-mono-tabular uppercase tracking-wider text-slate-400">
                       <BatteryIcon level={hud.battery} />
-                      <span>Torch</span>
+                      <span className="hidden sm:inline">Torch</span>
                     </span>
                     <span
                       data-testid="hud-battery"
-                      className={`text-sm font-mono-tabular font-bold leading-none hud-stroke ${
+                      className={`text-[11px] sm:text-sm font-mono-tabular font-bold leading-none hud-stroke ${
                         hud.battery <= 20 ? 'text-rose-400' : 'text-emerald-400'
                       }`}
                     >
@@ -1714,7 +1727,7 @@ export function GameShell() {
                       style={{ width: `${Math.max(0, Math.min(100, hud.battery))}%` }}
                     />
                   </div>
-                  <div className="mt-1 flex items-center justify-between text-[10px] font-mono-tabular text-slate-400">
+                  <div className="mt-1 hidden sm:flex items-center justify-between text-[10px] font-mono-tabular text-slate-400">
                     <span data-testid="hud-batteries">Packs: {hud.batteries}</span>
                     {hud.batteries > 0 && hud.battery < 98 && (
                       <button
@@ -1732,17 +1745,17 @@ export function GameShell() {
                   </div>
                 </div>
 
-                <div className="h-9 w-px bg-slate-700/70" />
+                <div className="h-6 sm:h-9 w-px bg-slate-700/70" />
 
                 {/* Stamina + Stealth Posture */}
-                <div className="min-w-[114px]">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <span className="text-[10px] font-mono-tabular uppercase tracking-wider text-slate-400">
-                      Stamina
+                <div className="min-w-[44px] sm:min-w-[114px]">
+                  <div className="flex items-baseline justify-between gap-1 sm:gap-2">
+                    <span className="text-[9px] sm:text-[10px] font-mono-tabular uppercase tracking-wider text-slate-400">
+                      Stm<span className="hidden sm:inline">ina</span>
                     </span>
                     <span
                       data-testid="hud-stamina"
-                      className="text-xs font-mono-tabular font-bold text-amber-300"
+                      className="text-[11px] sm:text-xs font-mono-tabular font-bold text-amber-300"
                     >
                       {hud.stamina}%
                     </span>
@@ -1753,7 +1766,7 @@ export function GameShell() {
                       style={{ width: `${Math.max(0, Math.min(100, hud.stamina))}%` }}
                     />
                   </div>
-                  <div className="mt-1 flex items-center gap-1.5 text-[10px] font-mono-tabular">
+                  <div className="mt-1 hidden sm:flex items-center gap-1.5 text-[10px] font-mono-tabular">
                     <button
                       type="button"
                       tabIndex={-1}
@@ -1783,10 +1796,72 @@ export function GameShell() {
                   </div>
                 </div>
 
-                <div className="h-9 w-px bg-slate-700/70" />
+                <div className="h-6 sm:h-9 w-px bg-slate-700/70" />
+
+                {/* HP & Medkit Trauma Shield */}
+                <div className="min-w-[42px] sm:min-w-[116px]">
+                  <div className="flex items-baseline justify-between gap-1 sm:gap-2">
+                    <span className="inline-flex items-center gap-1 text-[9.5px] sm:text-[10px] font-mono-tabular uppercase tracking-wider text-rose-300">
+                      <HeartPulse className="w-3 h-3 shrink-0" />
+                      <span className="hidden sm:inline">Vitals</span>
+                    </span>
+                    <span
+                      data-testid="hud-hp"
+                      className={`text-[11px] sm:text-xs font-mono-tabular font-bold leading-none ${
+                        hud.hp <= 45 ? 'text-rose-400' : 'text-emerald-300'
+                      }`}
+                    >
+                      {hud.hp}
+                      <span className="hidden sm:inline">/{hud.maxHp}</span>
+                    </span>
+                  </div>
+                  <div className="mt-1 h-1.5 w-full rounded-sm bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-[width] duration-150 ${
+                        hud.hp <= 45 ? 'bg-rose-500' : 'bg-emerald-400'
+                      }`}
+                      style={{
+                        width: `${Math.max(0, Math.min(100, (hud.hp / Math.max(1, hud.maxHp)) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="mt-1 hidden sm:flex items-center justify-between gap-1.5 text-[10px] font-mono-tabular">
+                    <span data-testid="hud-medkits" className="text-rose-200 font-bold">
+                      Kit ×{hud.medkits}
+                    </span>
+                    {hud.medkitShieldSeconds > 0 ? (
+                      <span
+                        data-testid="hud-medkit-shield"
+                        className="text-emerald-300 font-bold"
+                      >
+                        SHIELD {hud.medkitShieldSeconds}s
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        data-testid="hud-medkit-btn"
+                        disabled={hud.medkits <= 0}
+                        onClick={(e) => {
+                          e.currentTarget.blur();
+                          engineRef.current?.triggerUseMedkit(0);
+                        }}
+                        className={`pointer-events-auto underline cursor-pointer ${
+                          hud.medkits > 0
+                            ? 'text-rose-300 hover:text-rose-200 font-bold'
+                            : 'text-slate-500 cursor-default no-underline'
+                        }`}
+                      >
+                        [T] Heal
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="hidden lg:block h-9 w-px bg-slate-700/70" />
 
                 {/* High-Voltage Fuses + Chapter Tasks */}
-                <div>
+                <div className="hidden lg:block">
                   <div className="flex items-center gap-2">
                     <FuseIcon active={hud.fuses > 0} />
                     <span data-testid="hud-fuses" className="text-xs font-mono-tabular font-bold text-amber-300">
@@ -1806,8 +1881,8 @@ export function GameShell() {
               </div>
             )}
 
-            {/* Chapter Mission & Tasks Checklist */}
-            <div className="w-[346px] px-2.5 py-1.5 rounded-md bg-[#080d1a]/90 border border-slate-700/80 text-[10px] font-mono-tabular space-y-0.5">
+            {/* Chapter Mission & Tasks Checklist (shown on lg+ landscape tablet & desktop so portrait phone/tablet stay open) */}
+            <div className="hidden lg:block w-[300px] xl:w-[346px] px-2.5 py-1.5 rounded-md bg-[#080d1a]/90 border border-slate-700/80 text-[10px] font-mono-tabular space-y-0.5">
               <div className="flex items-center justify-between border-b border-slate-800 pb-0.5">
                 <span data-testid="hud-chapter" className="text-sky-300 font-bold uppercase text-[10.5px]">
                   {hud.matchVariant === 'become_key'
@@ -1917,7 +1992,7 @@ export function GameShell() {
                 }`}
               >
                 <BulbIcon active={hud.roomLightsOn} />
-                <span>Lights [L]</span>
+                <span className="hidden sm:inline">Lights [L]</span>
               </button>
 
               <button
@@ -1935,7 +2010,7 @@ export function GameShell() {
                 }`}
               >
                 <FlashlightIcon active={hud.flashlightOn} />
-                <span>Torch [{settings.platformMode === 'vr' ? 'Y/F' : 'F'}]</span>
+                <span className="hidden sm:inline">Torch [{settings.platformMode === 'vr' ? 'Y/F' : 'F'}]</span>
               </button>
 
               <button
@@ -1947,7 +2022,7 @@ export function GameShell() {
                   onlineRef.current?.toggleMic();
                 }}
                 aria-label="Toggle Voice Chat Mic"
-                className={`inline-flex items-center gap-1 px-2.5 py-2 rounded-md border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                className={`hidden sm:inline-flex items-center gap-1 px-2.5 py-2 rounded-md border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                   onlineStatus.micEnabled
                     ? onlineStatus.isSpeaking
                       ? 'bg-emerald-500/35 border-emerald-300 text-white'
@@ -1968,7 +2043,7 @@ export function GameShell() {
                   setShowStoryArchive(true);
                 }}
                 aria-label="Project Keymaker Story Logs"
-                className="p-2 rounded-md bg-[#080d1a]/90 border border-slate-700 text-amber-300 hover:text-amber-200 hover:border-amber-400 transition-colors cursor-pointer"
+                className="hidden sm:inline-flex p-2 rounded-md bg-[#080d1a]/90 border border-slate-700 text-amber-300 hover:text-amber-200 hover:border-amber-400 transition-colors cursor-pointer"
               >
                 <BookOpen className="w-4 h-4" />
               </button>
@@ -1996,7 +2071,7 @@ export function GameShell() {
                   setShowMixer((s) => !s);
                 }}
                 aria-label="Volume Mixer"
-                className={`p-2 rounded-md border transition-colors cursor-pointer ${
+                className={`hidden sm:inline-flex p-2 rounded-md border transition-colors cursor-pointer ${
                   showMixer
                     ? 'bg-sky-500/25 border-sky-400 text-white'
                     : 'bg-[#080d1a]/90 border-slate-700 text-slate-300 hover:text-white'
@@ -2010,7 +2085,7 @@ export function GameShell() {
                 tabIndex={-1}
                 onClick={handleToggleMute}
                 aria-label={muted ? 'Unmute Audio' : 'Mute Audio'}
-                className="p-2 rounded-md bg-[#080d1a]/90 border border-slate-700 text-slate-300 hover:text-white hover:border-slate-500 transition-colors cursor-pointer"
+                className="hidden sm:inline-flex p-2 rounded-md bg-[#080d1a]/90 border border-slate-700 text-slate-300 hover:text-white hover:border-slate-500 transition-colors cursor-pointer"
               >
                 {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               </button>
@@ -2156,7 +2231,11 @@ export function GameShell() {
           {hud.activeDialog && !hud.activeTask && (
             <div
               data-testid="dialog-box"
-              className="fixed bottom-24 left-1/2 -translate-x-1/2 z-20 w-[min(92vw,560px)] pointer-events-auto"
+              className={`fixed left-1/2 -translate-x-1/2 z-30 w-[min(92vw,560px)] pointer-events-auto ${
+                settings.platformMode === 'mobile' || settings.touchControls
+                  ? 'bottom-[232px] xl:bottom-24'
+                  : 'bottom-24'
+              }`}
             >
               <div
                 data-testid="story-caption"
@@ -2221,19 +2300,19 @@ export function GameShell() {
           )}
 
           {/* Bottom-Left Waypoint Compass + Held Cargo Indicator */}
-          <div className="absolute bottom-4 left-3 flex flex-col gap-1.5 pointer-events-none">
+          <div className="absolute bottom-3 left-3 flex flex-col gap-1.5 pointer-events-none max-w-[92vw] sm:max-w-none">
             {hud.grabbedPropLabel && (
               <div
                 data-testid="held-prop-badge"
                 className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md bg-sky-700/92 border border-sky-300 text-xs font-mono-tabular font-bold text-white shadow-lg"
               >
-                <Package className="w-4 h-4" />
-                <span>HOLDING BY HAND: {hud.grabbedPropLabel} · [Click / G] Throw</span>
+                <Package className="w-4 h-4 shrink-0" />
+                <span className="truncate">HOLDING BY HAND: {hud.grabbedPropLabel} · [Click / G] Throw</span>
               </div>
             )}
-            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md bg-[#080d1a]/88 border border-slate-700 text-[11px] font-mono-tabular text-slate-300">
-              <Compass className="w-3.5 h-3.5 text-amber-400" />
-              <span>Target: {hud.guide.waypointLabel}</span>
+            <div className="inline-flex items-center gap-2 px-2.5 sm:px-3 py-1.5 rounded-md bg-[#080d1a]/88 border border-slate-700 text-[10.5px] sm:text-[11px] font-mono-tabular text-slate-300">
+              <Compass className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span className="truncate">Target: {hud.guide.waypointLabel}</span>
             </div>
             {settings.platformMode === 'console' && (
               <div
@@ -2297,7 +2376,7 @@ export function GameShell() {
           ) : (
             <div
               data-testid="hud-arsenal-bar"
-              className="absolute bottom-3 right-3 flex flex-wrap items-center justify-end gap-1.5 pointer-events-auto max-w-[680px]"
+              className="hidden sm:flex absolute bottom-3 right-3 flex-wrap items-center justify-end gap-1.5 pointer-events-auto max-w-[680px]"
             >
               <button
                 type="button"
@@ -2361,6 +2440,48 @@ export function GameShell() {
                 AMMO: {hud.ammo}/{hud.maxAmmo}
               </div>
             </div>
+          )}
+
+          {/* Mobile & Tablet On-Screen Dual-Stick Touch Controller */}
+          {(settings.platformMode === 'mobile' || settings.touchControls) && !hud.activeTask && (
+            <MobileTouchControls
+              hasGunActive={hud.activeSlot >= 2}
+              isKeyHunter={hud.isPlayerKey}
+              hasHoverPrompt={Boolean(hud.hoverTarget)}
+              hoverLabel={hud.hoverTarget?.prompt}
+              torchOn={hud.flashlightOn}
+              sneaking={hud.isSneaking}
+              holdingProp={Boolean(hud.grabbedPropLabel)}
+              medkits={hud.medkits}
+              medkitShieldSeconds={hud.medkitShieldSeconds}
+              onMoveInput={(fwd, str, spr, snk) => {
+                engineRef.current?.setTouchMove(fwd, str, spr, snk);
+              }}
+              onLookDelta={(turn, pitch) => {
+                engineRef.current?.addTouchLookDelta(turn, pitch);
+              }}
+              onPrimaryAction={() => {
+                engineRef.current?.triggerPrimaryAction(0);
+              }}
+              onInteract={() => {
+                engineRef.current?.triggerInteract(0);
+              }}
+              onToggleTorch={() => {
+                engineRef.current?.toggleFlashlight(0);
+              }}
+              onToggleSneak={() => {
+                engineRef.current?.toggleSneak(0);
+              }}
+              onCycleWeapon={() => {
+                engineRef.current?.cycleWeaponSlot(0, 1);
+              }}
+              onReload={() => {
+                engineRef.current?.triggerReloadBattery(0);
+              }}
+              onUseMedkit={() => {
+                engineRef.current?.triggerUseMedkit(0);
+              }}
+            />
           )}
         </div>
       )}
@@ -2978,9 +3099,9 @@ export function GameShell() {
               {(
                 [
                   { id: 'graphics', label: 'Graphics & RT', Icon: Cpu },
-                  { id: 'platform', label: 'PC / VR / Console', Icon: Gamepad2 },
+                  { id: 'platform', label: 'Controls & Platforms', Icon: Gamepad2 },
                   { id: 'audio', label: 'Audio Mixer', Icon: Volume2 },
-                  { id: 'builds', label: 'Web · HTML · EXE · APK', Icon: Download },
+                  { id: 'builds', label: 'Web · HTML · ZIP · APK', Icon: Download },
                 ] as const
               ).map(({ id, label, Icon }) => (
                 <button
@@ -3121,25 +3242,31 @@ export function GameShell() {
 
               {settingsTab === 'platform' && (
                 <div className="space-y-4">
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     {(
                       [
                         {
                           id: 'pc',
                           title: 'PC Desktop',
-                          desc: 'Mouse + Keyboard FPS controls',
+                          desc: 'Mouse + Keyboard FPS',
                           Icon: Monitor,
+                        },
+                        {
+                          id: 'mobile',
+                          title: 'Mobile / Tablet',
+                          desc: 'Touch stick & look pad',
+                          Icon: Smartphone,
                         },
                         {
                           id: 'vr',
                           title: 'VR Headset',
-                          desc: 'WebXR stereo tracking & 92° FOV',
+                          desc: 'WebXR & 3D hands',
                           Icon: Glasses,
                         },
                         {
                           id: 'console',
                           title: 'PS / Console',
-                          desc: 'DualSense gamepad + aim assist',
+                          desc: 'DualSense gamepad',
                           Icon: Gamepad2,
                         },
                       ] as { id: PlatformMode; title: string; desc: string; Icon: typeof Monitor }[]
@@ -3149,19 +3276,43 @@ export function GameShell() {
                         type="button"
                         data-testid={`setting-platform-${id}`}
                         onClick={() => handleUpdateSettings({ platformMode: id })}
-                        className={`p-3 rounded border text-left cursor-pointer ${
+                        className={`p-2.5 rounded border text-left cursor-pointer ${
                           settings.platformMode === id
                             ? 'bg-indigo-500/25 border-indigo-400 text-white'
                             : 'bg-[#070b15] border-slate-700 text-slate-300 hover:border-slate-500'
                         }`}
                       >
-                        <div className="flex items-center gap-2 font-display font-bold text-sm">
-                          <Icon className="w-4 h-4 text-indigo-300" />
-                          <span>{title}</span>
+                        <div className="flex items-center gap-1.5 font-display font-bold text-xs sm:text-sm">
+                          <Icon className="w-4 h-4 text-indigo-300 shrink-0" />
+                          <span className="truncate">{title}</span>
                         </div>
-                        <div className="mt-1 text-[11px] text-slate-400">{desc}</div>
+                        <div className="mt-1 text-[10.5px] text-slate-400">{desc}</div>
                       </button>
                     ))}
+                  </div>
+
+                  {/* Always-Available On-Screen Touch Controller Switch for Phones, Tablets & 2-in-1s */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded border border-slate-800 bg-[#070b15]">
+                    <div>
+                      <div className="font-display font-bold text-xs sm:text-sm text-white">
+                        On-Screen Mobile &amp; Tablet Touch Controller
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Shows the left move thumbstick, right swipe look pad, and thumb action buttons
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="setting-touch-toggle"
+                      onClick={() => handleUpdateSettings({ touchControls: !settings.touchControls })}
+                      className={`px-3.5 py-1.5 rounded font-display font-bold text-xs cursor-pointer whitespace-nowrap shrink-0 ${
+                        settings.touchControls || settings.platformMode === 'mobile'
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'bg-slate-800 border border-slate-600 text-slate-200 hover:border-sky-400'
+                      }`}
+                    >
+                      {settings.touchControls || settings.platformMode === 'mobile' ? 'Touch Pad ON' : 'Touch Pad OFF'}
+                    </button>
                   </div>
 
                   {settings.platformMode === 'vr' && (
@@ -3206,6 +3357,20 @@ export function GameShell() {
                     </div>
                   )}
 
+                  {settings.platformMode === 'mobile' && (
+                    <div
+                      data-testid="mobile-settings-info"
+                      className="p-3.5 rounded border border-emerald-500/40 bg-[#071412] space-y-1.5"
+                    >
+                      <div className="font-display font-bold text-sm text-emerald-200">
+                        Phone &amp; Tablet Touch Layout Active
+                      </div>
+                      <p className="text-[11px] text-slate-300 leading-relaxed">
+                        Multi-touch lets you steer with the Left Stick while swiping anywhere on the right half of the screen to aim and tapping Grab/Fire, Act, Torch, Sneak, Sprint, Swap, or Reload.
+                      </p>
+                    </div>
+                  )}
+
                   {settings.platformMode === 'console' && (
                     <div className="p-3.5 rounded border border-indigo-500/40 bg-[#070b18] space-y-2">
                       <div className="flex items-center justify-between">
@@ -3229,23 +3394,42 @@ export function GameShell() {
                     </div>
                   )}
 
-                  {settings.platformMode === 'pc' && (
-                    <div className="p-3.5 rounded border border-slate-800 bg-[#070b15]">
-                      <div className="font-display font-bold text-sm text-white mb-2">
-                        PC Mouse &amp; Keyboard Controls
-                      </div>
-                      <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] font-mono-tabular text-slate-300">
-                        <span>WASD · Move</span>
-                        <span>Shift / C · Sprint / Sneak</span>
-                        <span>Click / G · Grab or Shoot</span>
-                        <span>E · Interact / Hide / Log</span>
-                        <span>[1] · Articulated Bare Hands</span>
-                        <span>[2–5] / Q · 4 Firearms</span>
-                        <span>F / L · Flashlight / Ship Lights</span>
-                        <span>R / H · Reload / Talk to Vance</span>
-                      </div>
+                  {/* Cross-Platform Controls Comparison Table */}
+                  <div className="rounded border border-slate-800 bg-[#070b15] overflow-hidden">
+                    <div className="px-3 py-2 border-b border-slate-800 font-display font-bold text-xs text-sky-300 uppercase tracking-wider">
+                      All-Platform Controls Table
                     </div>
-                  )}
+                    <div className="overflow-x-auto">
+                      <table
+                        data-testid="controls-comparison-table"
+                        className="w-full text-left border-collapse text-[11px] font-mono-tabular"
+                      >
+                        <thead>
+                          <tr className="border-b border-slate-800 text-slate-400 bg-[#050811]">
+                            <th className="py-2 px-2.5 font-bold">Action</th>
+                            <th className="py-2 px-2.5 font-bold">PC</th>
+                            <th className="py-2 px-2.5 font-bold text-emerald-300">Mobile / Tablet</th>
+                            <th className="py-2 px-2.5 font-bold text-sky-300">VR</th>
+                            <th className="py-2 px-2.5 font-bold text-indigo-300">Console</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {PLATFORM_CONTROL_TABLE.map((row) => (
+                            <tr
+                              key={row.action}
+                              className="border-b border-slate-800/70 last:border-b-0 hover:bg-slate-900/50"
+                            >
+                              <td className="py-1.5 px-2.5 font-bold text-white whitespace-nowrap">{row.action}</td>
+                              <td className="py-1.5 px-2.5 text-slate-300">{row.pc}</td>
+                              <td className="py-1.5 px-2.5 text-emerald-200">{row.mobile}</td>
+                              <td className="py-1.5 px-2.5 text-sky-200">{row.vr}</td>
+                              <td className="py-1.5 px-2.5 text-indigo-200">{row.console}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -3315,6 +3499,29 @@ export function GameShell() {
 
               {settingsTab === 'builds' && (
                 <div className="space-y-3.5" data-testid="builds-tab-content">
+                  <div className="p-3.5 rounded border border-emerald-500/45 bg-[#071514] flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-[200px] flex-1">
+                      <div className="flex items-center gap-2 font-display font-bold text-sm text-emerald-200">
+                        <Archive className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <span>Complete Project .ZIP Archive</span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-300 leading-relaxed">
+                        Downloads a runnable bundle containing full source code, 3D assets,{' '}
+                        <code className="text-emerald-200">README-HOW-TO-RUN.txt</code>, and scripts for standalone{' '}
+                        <code className="text-amber-200">.html</code>, Windows <code className="text-sky-200">.exe</code>, and Android <code className="text-emerald-200">.apk</code>.
+                      </div>
+                    </div>
+                    <a
+                      href="/api/download-zip"
+                      download="uscss-aegis-09-project-keymaker.zip"
+                      data-testid="download-zip-btn"
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-display font-bold text-xs cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      <Download className="w-4 h-4" />
+                      Download Complete .ZIP
+                    </a>
+                  </div>
+
                   <div className="p-3.5 rounded border border-sky-500/40 bg-[#070e1c] flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <div className="font-display font-bold text-sm text-white">
@@ -3356,17 +3563,16 @@ export function GameShell() {
                       </div>
                     </div>
 
-                    <div className="p-3 rounded border border-slate-800 bg-[#070b15] space-y-1.5">
+                    <div className="p-3 rounded border border-emerald-500/35 bg-[#070b15] space-y-1.5">
                       <div className="flex items-center gap-1.5 font-display font-bold text-emerald-300">
                         <Smartphone className="w-4 h-4" />
-                        <span>Android .APK</span>
+                        <span>Android .APK &amp; Tablet</span>
                       </div>
                       <p className="text-[11px] text-slate-300 leading-relaxed">
-                        Capacitor mobile build project configured in{' '}
-                        <code className="text-emerald-200">capacitor.config.ts</code>.
+                        On Android phones/tablets, use <strong>Install App (PWA)</strong> above for instant fullscreen offline play—no sideload needed. To compile a native <code className="text-emerald-200">.apk</code> via <code className="text-emerald-200">capacitor.config.ts</code> on your PC (Android Studio/SDK required):
                       </p>
-                      <div className="px-2 py-1 rounded bg-black/50 font-mono-tabular text-[10.5px] text-emerald-300">
-                        npm run build:apk
+                      <div className="px-2 py-1 rounded bg-black/50 font-mono-tabular text-[10px] text-emerald-300 break-all">
+                        npx cap add android &amp;&amp; npm run build:apk
                       </div>
                     </div>
                   </div>

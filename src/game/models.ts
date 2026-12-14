@@ -112,21 +112,23 @@ export function buildGunModel(): THREE.Group {
   const group = new THREE.Group();
 
   const polymerMat = new THREE.MeshStandardMaterial({
-    color: 0x1e2430,
-    roughness: 0.72,
-    metalness: 0.15,
+    color: 0x1a2232,
+    roughness: 0.62,
+    metalness: 0.22,
   });
-  const slideMat = new THREE.MeshStandardMaterial({
-    color: 0x7c8aa5,
-    roughness: 0.24,
-    metalness: 0.88,
+  const slideMat = new THREE.MeshPhysicalMaterial({
+    color: 0x8b9bb6,
+    roughness: 0.18,
+    metalness: 0.92,
+    clearcoat: 0.55,
+    clearcoatRoughness: 0.14,
   });
   const accentMat = new THREE.MeshStandardMaterial({
     color: 0x38bdf8,
     emissive: 0x0ea5e9,
-    emissiveIntensity: 1.6,
-    roughness: 0.25,
-    metalness: 0.2,
+    emissiveIntensity: 1.75,
+    roughness: 0.2,
+    metalness: 0.25,
   });
 
   const frame = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.045, 0.24), polymerMat);
@@ -171,14 +173,20 @@ export function buildGunModel(): THREE.Group {
 
 export function buildShotgunModel(): THREE.Group {
   const group = new THREE.Group();
-  const hullMat = new THREE.MeshStandardMaterial({ color: 0x1e2430, roughness: 0.58, metalness: 0.35 });
-  const barrelMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.25, metalness: 0.88 });
-  const pumpMat = new THREE.MeshStandardMaterial({ color: 0x9a3412, roughness: 0.45, metalness: 0.3 });
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0x1a2232, roughness: 0.52, metalness: 0.42 });
+  const barrelMat = new THREE.MeshPhysicalMaterial({
+    color: 0x7c8ca3,
+    roughness: 0.2,
+    metalness: 0.92,
+    clearcoat: 0.48,
+    clearcoatRoughness: 0.16,
+  });
+  const pumpMat = new THREE.MeshStandardMaterial({ color: 0x9a3412, roughness: 0.42, metalness: 0.34 });
   const coreMat = new THREE.MeshStandardMaterial({
     color: 0xf97316,
     emissive: 0xea580c,
-    emissiveIntensity: 1.75,
-    roughness: 0.2,
+    emissiveIntensity: 1.85,
+    roughness: 0.18,
   });
 
   const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.075, 0.28), hullMat);
@@ -258,12 +266,18 @@ export function buildCarbineModel(): THREE.Group {
 
 export function buildRailgunModel(): THREE.Group {
   const group = new THREE.Group();
-  const frameMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.35, metalness: 0.78 });
-  const titaniumMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.2, metalness: 0.92 });
+  const frameMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.32, metalness: 0.8 });
+  const titaniumMat = new THREE.MeshPhysicalMaterial({
+    color: 0xa2b3cc,
+    roughness: 0.16,
+    metalness: 0.94,
+    clearcoat: 0.65,
+    clearcoatRoughness: 0.12,
+  });
   const coilMat = new THREE.MeshStandardMaterial({
     color: 0x10b981,
     emissive: 0x10b981,
-    emissiveIntensity: 2.2,
+    emissiveIntensity: 2.3,
     roughness: 0.14,
   });
 
@@ -342,6 +356,98 @@ export function buildKeyClawViewModel(): THREE.Group {
   return group;
 }
 
+export function buildMedkitPickupModel(): THREE.Group {
+  const group = new THREE.Group();
+
+  const caseMat = new THREE.MeshPhysicalMaterial({
+    color: 0xf1f5f9,
+    roughness: 0.24,
+    metalness: 0.14,
+    clearcoat: 0.72,
+    clearcoatRoughness: 0.14,
+  });
+  const trimMat = new THREE.MeshStandardMaterial({
+    color: 0x334155,
+    roughness: 0.42,
+    metalness: 0.68,
+  });
+  const latchMat = new THREE.MeshPhysicalMaterial({
+    color: 0x94a3b8,
+    roughness: 0.18,
+    metalness: 0.92,
+    clearcoat: 0.45,
+  });
+  const crossMat = new THREE.MeshStandardMaterial({
+    color: 0xef4444,
+    emissive: 0xdc2626,
+    emissiveIntensity: 0.95,
+    roughness: 0.22,
+  });
+  const serumMat = new THREE.MeshStandardMaterial({
+    color: 0x34d399,
+    emissive: 0x10b981,
+    emissiveIntensity: 1.65,
+    roughness: 0.14,
+  });
+
+  // Main sterile medical composite shell
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.14, 0.26), caseMat);
+  body.position.set(0, 0.08, 0);
+  group.add(body);
+
+  // Protective corner bumper band
+  const seam = new THREE.Mesh(new THREE.BoxGeometry(0.37, 0.022, 0.27), trimMat);
+  seam.position.set(0, 0.085, 0);
+  group.add(seam);
+
+  // Top carry handle
+  const handleBar = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.022, 0.026), trimMat);
+  handleBar.position.set(0, 0.178, 0);
+  group.add(handleBar);
+  for (const hx of [-0.058, 0.058]) {
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.036, 0.026), latchMat);
+    post.position.set(hx, 0.16, 0);
+    group.add(post);
+  }
+
+  // Front chrome clasps
+  for (const lx of [-0.1, 0.1]) {
+    const clasp = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.048, 0.018), latchMat);
+    clasp.position.set(lx, 0.085, 0.136);
+    group.add(clasp);
+  }
+
+  // Top glowing Red Cross emblem
+  const crossTopH = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.014, 0.036), crossMat);
+  crossTopH.position.set(0, 0.152, 0.015);
+  group.add(crossTopH);
+  const crossTopV = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.014, 0.11), crossMat);
+  crossTopV.position.set(0, 0.152, 0.015);
+  group.add(crossTopV);
+
+  // Front badge Red Cross + green bio-gel gauge strip
+  const crossFrontH = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.022, 0.012), crossMat);
+  crossFrontH.position.set(0, 0.09, 0.135);
+  group.add(crossFrontH);
+  const crossFrontV = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.068, 0.012), crossMat);
+  crossFrontV.position.set(0, 0.09, 0.135);
+  group.add(crossFrontV);
+
+  const serumBar = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.18, 10), serumMat);
+  serumBar.rotation.z = Math.PI / 2;
+  serumBar.position.set(0, 0.154, -0.078);
+  group.add(serumBar);
+
+  group.traverse((obj) => {
+    if ((obj as THREE.Mesh).isMesh) {
+      obj.castShadow = true;
+      obj.receiveShadow = true;
+    }
+  });
+
+  return group;
+}
+
 export function buildWeaponPickupModel(type: LootType): THREE.Group {
   if (type === 'gun') {
     const g = buildGunModel();
@@ -361,6 +467,11 @@ export function buildWeaponPickupModel(type: LootType): THREE.Group {
   if (type === 'railgun') {
     const g = buildRailgunModel();
     g.scale.setScalar(1.18);
+    return g;
+  }
+  if (type === 'medkit') {
+    const g = buildMedkitPickupModel();
+    g.scale.setScalar(1.25);
     return g;
   }
   if (type === 'battery') {
@@ -1996,21 +2107,23 @@ export function buildChaserModel(
     roughness: 0.42,
     metalness: 0.9,
   });
-  const sculptedFaceMat = new THREE.MeshStandardMaterial({
+  const sculptedFaceMat = new THREE.MeshPhysicalMaterial({
     map: brassTex ?? null,
     bumpMap: brassBumpTex ?? null,
-    bumpScale: 0.028,
+    bumpScale: 0.032,
     roughnessMap: brassRoughTex ?? null,
     color: baseBrassHex,
-    roughness: 0.34,
-    metalness: 0.92,
+    roughness: 0.3,
+    metalness: 0.93,
+    clearcoat: 0.44,
+    clearcoatRoughness: 0.22,
   });
   const tarnishedMat = new THREE.MeshStandardMaterial({
     bumpMap: brassBumpTex ?? null,
-    bumpScale: 0.024,
+    bumpScale: 0.026,
     color: trimBrassHex,
-    roughness: 0.52,
-    metalness: 0.78,
+    roughness: 0.5,
+    metalness: 0.8,
   });
   const creaseMat = new THREE.MeshStandardMaterial({
     color: 0x160b04,
@@ -2022,10 +2135,12 @@ export function buildChaserModel(
     roughness: 0.96,
     metalness: 0.08,
   });
-  const fangMat = new THREE.MeshStandardMaterial({
+  const fangMat = new THREE.MeshPhysicalMaterial({
     color: 0xe7d2a8,
-    roughness: 0.22,
-    metalness: 0.86,
+    roughness: 0.18,
+    metalness: 0.88,
+    clearcoat: 0.52,
+    clearcoatRoughness: 0.16,
   });
 
   const glowHex = archetype === 'stalker' ? 0xf59e0b : archetype === 'charger' ? 0xef4444 : 0xeab308;

@@ -23,7 +23,7 @@ export type FpsLimit = 30 | 60 | 120 | 0;
 
 export type ResolutionScale = 0.5 | 0.75 | 1.0 | 1.5;
 
-export type PlatformMode = 'pc' | 'vr' | 'console';
+export type PlatformMode = 'pc' | 'vr' | 'console' | 'mobile';
 
 export interface GameSettings {
   graphicsQuality: GraphicsQuality;
@@ -31,6 +31,7 @@ export interface GameSettings {
   fpsLimit: FpsLimit;
   resolutionScale: ResolutionScale;
   platformMode: PlatformMode;
+  touchControls: boolean;
   fov: number;
   masterVolume: number;
   sfxVolume: number;
@@ -40,7 +41,7 @@ export interface GameSettings {
 
 export type WeaponKind = 'sidearm' | 'shotgun' | 'carbine' | 'railgun';
 
-export type LootType = 'gun' | 'shotgun' | 'carbine' | 'railgun' | 'battery' | 'ammo' | 'fuse';
+export type LootType = 'gun' | 'shotgun' | 'carbine' | 'railgun' | 'battery' | 'ammo' | 'fuse' | 'medkit';
 
 export type ChaserArchetype = 'stalker' | 'charger' | 'flanker';
 
@@ -401,6 +402,7 @@ export interface SimInput {
   grabPressed?: boolean;
   redHandPressed?: boolean;
   reloadBatteryPressed?: boolean;
+  useMedkitPressed?: boolean;
   toggleLightsPressed: boolean;
   lightsOnShortcut: boolean;
   lightsOffShortcut: boolean;
@@ -425,6 +427,8 @@ export interface SimEvent {
     | 'drawer_close'
     | 'pickup_gun'
     | 'pickup_battery'
+    | 'pickup_medkit'
+    | 'use_medkit'
     | 'pickup_fuse'
     | 'battery_reload'
     | 'charge_flashlight'
@@ -528,6 +532,8 @@ export interface PlayerState {
   flashlightOn: boolean;
   battery: number;
   batteries: number;
+  medkits: number;
+  medkitShieldTimer: number;
   hoverTarget: InteractTarget | null;
   statusBanner: string;
   statusBannerTimer: number;
@@ -624,6 +630,8 @@ export interface PlayerHudSnapshot {
   flashlightOn: boolean;
   battery: number;
   batteries: number;
+  medkits: number;
+  medkitShieldSeconds: number;
   hasHands: boolean;
   grabbedPropLabel: string | null;
   hasGun: boolean;
@@ -699,6 +707,8 @@ export interface HudSnapshot {
   powerSupply: number;
   battery: number;
   batteries: number;
+  medkits: number;
+  medkitShieldSeconds: number;
   roomLightsOn: boolean;
   flashlightOn: boolean;
   hasGun: boolean;

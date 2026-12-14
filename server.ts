@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import express from 'express';
 import { GoogleGenAI } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
+import { buildZipArchive, collectProjectFiles } from './server/zipBuilder';
 
 let cachedTtsAi: GoogleGenAI | null = null;
 function getTtsAi(): GoogleGenAI | null {
@@ -275,6 +276,25 @@ async function bootstrapServer(): Promise<void> {
       difficulty: room.meta.difficulty,
     }));
     res.json({ rooms: list });
+  });
+
+  app.get('/api/download-zip', (_req, res) => {
+    try {
+      const files = collectProjectFiles(process.cwd());
+      const zipBuffer = buildZipArchive(files);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="uscss-aegis-09-project-keymaker.zip"',
+      );
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(zipBuffer);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to build ZIP archive.';
+      console.error('[/api/download-zip] error:', message);
+      res.status(500).json({ error: message });
+    }
   });
 
   app.post('/api/tts', async (req, res) => {

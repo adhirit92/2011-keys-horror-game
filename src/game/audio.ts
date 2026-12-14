@@ -408,6 +408,12 @@ export class GameAudio {
         case 'battery_reload':
           this.playBatterySnap();
           break;
+        case 'pickup_medkit':
+          this.playMedkitSound(false);
+          break;
+        case 'use_medkit':
+          this.playMedkitSound(true);
+          break;
         case 'pickup_fuse':
           this.playFuseGrab();
           break;
@@ -1071,6 +1077,24 @@ export class GameAudio {
       osc.connect(gain).connect(this.getOutputNode(ctx));
       osc.start(now + idx * 0.11);
       osc.stop(now + idx * 0.11 + 0.48);
+    });
+  }
+
+  private playMedkitSound(isHeal: boolean): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const notes = isHeal ? [523.25, 659.25, 783.99, 1046.5] : [440, 587.33];
+    notes.forEach((f, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = isHeal ? 'sine' : 'triangle';
+      osc.frequency.setValueAtTime(f, now + idx * 0.065);
+      gain.gain.setValueAtTime(isHeal ? 0.11 : 0.08, now + idx * 0.065);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.065 + (isHeal ? 0.28 : 0.16));
+      osc.connect(gain).connect(this.getOutputNode(ctx));
+      osc.start(now + idx * 0.065);
+      osc.stop(now + idx * 0.065 + 0.3);
     });
   }
 }

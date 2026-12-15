@@ -1,33 +1,27 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Archive,
+  Backpack,
   BookOpen,
-  Compass,
   Cpu,
-  Crosshair,
   Download,
-  EyeOff,
   Flame,
   Gamepad2,
   Glasses,
   Globe,
   HardDrive,
-  HeartPulse,
   Laptop,
   Mic,
   MicOff,
   Monitor,
   Moon,
-  Package,
   Pause,
   Play,
   Radio,
   Rocket,
   RotateCcw,
   Settings,
-  ShieldAlert,
   SkipForward,
-  Skull,
   SlidersHorizontal,
   Smartphone,
   Tv,
@@ -40,8 +34,8 @@ import {
 } from 'lucide-react';
 import { GameEngine } from '../game/GameEngine';
 import type { VolumeSettings } from '../game/audio';
+import { buildBackpackSummary, shouldShowMobileControls } from '../game/backpack';
 import { CHAPTER_DEFS, PLAYER_SPAWNS, ROOM_HALF_D, ROOM_HALF_W, SHIP_ROOMS } from '../game/levelData';
-import { WEAPON_DEFS } from '../game/simulation';
 import type {
   ChapterId,
   DifficultyTier,
@@ -58,24 +52,17 @@ import type {
   PlayerHudSnapshot,
   ResolutionScale,
   SimulationOptions,
-  WeaponKind,
 } from '../game/types';
 import { OnlineClient, type OnlineStatus } from '../net/OnlineClient';
-import { PLATFORM_CONTROL_TABLE } from '../game/mobileControls';
+import { isCoarseTouchDevice, PLATFORM_CONTROL_TABLE } from '../game/mobileControls';
 import { AmongUsTaskModal } from './AmongUsTasks';
+import { BackpackPanel } from './BackpackPanel';
 import { MobileTouchControls } from './MobileTouchControls';
 import {
-  BatteryIcon,
   BulbIcon,
-  CarbineIcon,
   FlashlightIcon,
-  FuseIcon,
-  HandsIcon,
   KeyFaceJumpscareSvg,
   KeyHunterCrownIcon,
-  RailgunIcon,
-  ShotgunIcon,
-  SidearmIcon,
   TaskSocketIcon,
   TitleLockupSvg,
 } from './HudIcons';
@@ -92,14 +79,6 @@ const PLAYER_KEY_HINTS: Record<number, { interactKey: string; controls: string }
 };
 
 const ALL_PLAYER_COUNTS: PlayerCount[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-const ARSENAL_ORDER: WeaponKind[] = ['sidearm', 'shotgun', 'carbine', 'railgun'];
-
-function renderWeaponIcon(kind: WeaponKind, active: boolean) {
-  if (kind === 'shotgun') return <ShotgunIcon active={active} />;
-  if (kind === 'carbine') return <CarbineIcon active={active} />;
-  if (kind === 'railgun') return <RailgunIcon active={active} />;
-  return <SidearmIcon active={active} />;
-}
 
 function formatTime(seconds: number): string {
   const m = Math.floor(seconds / 60);
@@ -209,16 +188,18 @@ function StarshipTopMap({
   hud,
   onlineStatus,
   compact = false,
+  expanded = false,
 }: {
   hud: HudSnapshot;
   onlineStatus: OnlineStatus;
   compact?: boolean;
+  expanded?: boolean;
 }) {
   return (
     <div
       data-testid="top-starship-map"
-      className={`rounded-md bg-[#060b16]/94 border border-sky-500/45 shadow-xl px-2 py-1 ${
-        compact ? 'w-[186px]' : 'w-[252px]'
+      className={`rounded-md bg-[#060b16]/90 border border-sky-500/45 shadow-xl px-2 py-1 ${
+        expanded ? 'w-[260px] sm:w-[320px]' : compact ? 'w-[148px] sm:w-[196px]' : 'w-[252px]'
       }`}
     >
       <div className="flex items-center justify-between gap-2 mb-1">
@@ -484,6 +465,12 @@ export function GameShell() {
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'graphics' | 'platform' | 'audio' | 'builds'>('graphics');
   const [showStoryArchive, setShowStoryArchive] = useState(false);
+  const [backpackOpen, setBackpackOpen] = useState(false);
+  const [mapExpanded, setMapExpanded] = useState(false);
+  const [touchOverride, setTouchOverride] = useState<boolean | null>(null);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1440,
+  );
   const [vrSupported, setVrSupported] = useState(false);
   const [vrFreeHand, setVrFreeHand] = useState(false);
   const [vrMessage, setVrMessage] = useState<string | null>(null);
@@ -808,6 +795,12 @@ export function GameShell() {
   }, [hud.activeTask]);
 
   useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
@@ -815,6 +808,12 @@ export function GameShell() {
       if (phase === 'chapter_clear' && (e.code === 'Enter' || e.code === 'Space')) {
         e.preventDefault();
         engineRef.current?.advanceChapter();
+        return;
+      }
+
+      if (phase === 'playing' && e.code === 'KeyB' && !e.repeat) {
+        e.preventDefault();
+        setBackpackOpen((prev) => !prev);
         return;
       }
 
@@ -932,7 +931,18 @@ export function GameShell() {
     onlineRef.current?.setRoomAndName(roomCodeInput, callsignInput);
   };
 
-  const chaserAlert = phase === 'playing' && (hud.nearRedAlert || hud.isChased || hud.keyHuntingAlert);
+  const isCoarseTouch =
+    typeof window !== 'undefined' &&
+    isCoarseTouchDevice(
+      'ontouchstart' in window,
+      typeof navigator !== 'undefined' ? navigator.maxTouchPoints || 0 : 0,
+      Boolean(window.matchMedia?.('(pointer: coarse)')?.matches),
+    );
+  const mobileControlsEnabled =
+    touchOverride ?? shouldShowMobileControls(settings, viewportWidth, isCoarseTouch);
+  const mobileControlsVisible = mobileControlsEnabled && !hud.activeTask;
+  const backpackSummary = buildBackpackSummary(hud);
+
   const dangerOpacity =
     hud.localSplitCount === 1
       ? hud.isPlayerKey
@@ -1627,425 +1637,48 @@ export function GameShell() {
         </div>
       )}
 
-      {/* SINGLE-VIEWPORT HUD (1P Solo OR 1–10P Host Viewport with AI Bots / Online Peers) */}
+      {/* SINGLE-VIEWPORT STREAMLINED PLAY HUD: MAP, DIALOG, BACKPACK & MOBILE CONTROLS */}
       {phase === 'playing' && hud.localSplitCount === 1 && (
         <div className="fixed inset-0 z-10 pointer-events-none">
-          {/* ALWAYS-VISIBLE TOP CENTER STARSHIP DECK MAP + ESCAPE GUIDE VANCE TRACKER */}
-          <div className="hidden lg:flex absolute top-3 left-1/2 -translate-x-1/2 pointer-events-none flex-col items-center gap-1.5">
-            <StarshipTopMap hud={hud} onlineStatus={onlineStatus} />
-
-            {/* Escape Guide Commander Vance Guidance Pill */}
-            <div
-              data-testid="guide-banner"
-              className="max-w-[460px] px-2.5 py-1 rounded-md bg-[#060b16]/94 border border-sky-400/50 text-[10.5px] font-mono-tabular text-sky-100 flex items-center gap-2 shadow-lg text-left leading-snug pointer-events-auto"
+          {/* Top-Left: Compact Starship Map (tap to expand/collapse) */}
+          <div className="absolute top-3 left-3 pointer-events-auto">
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="hud-map-toggle"
+              aria-label={mapExpanded ? 'Shrink Starship Map' : 'Expand Starship Map'}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                setMapExpanded((prev) => !prev);
+              }}
+              className="block text-left cursor-pointer"
             >
-              <Compass className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-              <span className="flex-1">
-                <strong className="text-amber-300">
-                  {hud.isPlayerKey ? 'GIANT KEY HUNTER:' : `${hud.guide.name}:`}
-                </strong>{' '}
-                {hud.isPlayerKey
-                  ? `Catch all ${hud.survivorsTotal} survivors before Escape Pod unlocks! [Click] Lunge · [E] Heat-Sense`
-                  : hud.guide.activeTip}
-              </span>
-              {!hud.isPlayerKey && (
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  data-testid="hail-vance-btn"
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    engineRef.current?.hailGuide();
-                  }}
-                  className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/60 hover:bg-amber-500/35 text-amber-200 text-[10px] font-bold cursor-pointer"
-                >
-                  <Radio className="w-3 h-3" />
-                  <span>Talk [H]</span>
-                </button>
-              )}
-            </div>
+              <StarshipTopMap hud={hud} onlineStatus={onlineStatus} compact expanded={mapExpanded} />
+            </button>
           </div>
 
-          {/* Top-Left Primary Telemetry: Key Hunter vs Survivor */}
-          <div className="absolute top-3 left-3 flex flex-col gap-2 pointer-events-none">
-            {hud.isPlayerKey ? (
-              <div
-                data-testid="key-hunter-telemetry"
-                className="flex items-center gap-3.5 px-3.5 py-2.5 rounded-md bg-[#18070d]/94 border-2 border-rose-500/75 shadow-lg"
-              >
-                <KeyHunterCrownIcon active />
-                <div>
-                  <div className="text-xs font-display font-bold text-rose-300 uppercase tracking-wider">
-                    YOU ARE THE GIANT KEY
-                  </div>
-                  <div className="text-[11px] font-mono-tabular text-amber-200 font-bold">
-                    Caught: {hud.catchesCount} · Survivors Left: {hud.survivorsRemaining}/{hud.survivorsTotal}
-                  </div>
-                </div>
-                <div className="h-8 w-px bg-rose-800/70" />
-                <div>
-                  <div className="text-[10px] font-mono-tabular text-slate-300 uppercase">Hunter HP</div>
-                  <div className="text-sm font-mono-tabular font-bold text-rose-400">
-                    {hud.hp}/{hud.maxHp}
-                  </div>
-                </div>
-                <div className="h-8 w-px bg-rose-800/70" />
-                <div>
-                  <div className="text-[10px] font-mono-tabular text-slate-300 uppercase">Heat-Sense [E]</div>
-                  <div className="text-xs font-mono-tabular font-bold text-amber-300">
-                    {hud.keySenseActive
-                      ? 'SCANNING MAP!'
-                      : hud.keySenseCooldown > 0
-                        ? `${Math.ceil(hud.keySenseCooldown)}s CD`
-                        : 'READY'}
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="flex items-center gap-1.5 sm:gap-3.5 px-2 sm:px-3.5 py-1.5 sm:py-2 rounded-md bg-[#080d1a]/92 border border-sky-500/35 shadow-lg">
-                {/* Flashlight Battery */}
-                <div className="min-w-[44px] sm:min-w-[122px]">
-                  <div className="flex items-baseline justify-between gap-1 sm:gap-2">
-                    <span className="inline-flex items-center gap-1 text-[9.5px] sm:text-[10px] font-mono-tabular uppercase tracking-wider text-slate-400">
-                      <BatteryIcon level={hud.battery} />
-                      <span className="hidden sm:inline">Torch</span>
-                    </span>
-                    <span
-                      data-testid="hud-battery"
-                      className={`text-[11px] sm:text-sm font-mono-tabular font-bold leading-none hud-stroke ${
-                        hud.battery <= 20 ? 'text-rose-400' : 'text-emerald-400'
-                      }`}
-                    >
-                      {hud.battery}%
-                    </span>
-                  </div>
-                  <div className="mt-1 h-1.5 w-full rounded-sm bg-slate-800 overflow-hidden">
-                    <div
-                      className={`h-full transition-[width] duration-150 ${
-                        hud.battery <= 20 ? 'bg-rose-500' : 'bg-emerald-400'
-                      }`}
-                      style={{ width: `${Math.max(0, Math.min(100, hud.battery))}%` }}
-                    />
-                  </div>
-                  <div className="mt-1 hidden sm:flex items-center justify-between text-[10px] font-mono-tabular text-slate-400">
-                    <span data-testid="hud-batteries">Packs: {hud.batteries}</span>
-                    {hud.batteries > 0 && hud.battery < 98 && (
-                      <button
-                        type="button"
-                        tabIndex={-1}
-                        onClick={(e) => {
-                          e.currentTarget.blur();
-                          engineRef.current?.reloadBattery(0);
-                        }}
-                        className="pointer-events-auto text-emerald-300 hover:text-emerald-200 underline cursor-pointer"
-                      >
-                        [R] Load
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="h-6 sm:h-9 w-px bg-slate-700/70" />
-
-                {/* Stamina + Stealth Posture */}
-                <div className="min-w-[44px] sm:min-w-[114px]">
-                  <div className="flex items-baseline justify-between gap-1 sm:gap-2">
-                    <span className="text-[9px] sm:text-[10px] font-mono-tabular uppercase tracking-wider text-slate-400">
-                      Stm<span className="hidden sm:inline">ina</span>
-                    </span>
-                    <span
-                      data-testid="hud-stamina"
-                      className="text-[11px] sm:text-xs font-mono-tabular font-bold text-amber-300"
-                    >
-                      {hud.stamina}%
-                    </span>
-                  </div>
-                  <div className="mt-1 h-1.5 w-full rounded-sm bg-slate-800 overflow-hidden">
-                    <div
-                      className="h-full bg-amber-400 transition-[width] duration-100"
-                      style={{ width: `${Math.max(0, Math.min(100, hud.stamina))}%` }}
-                    />
-                  </div>
-                  <div className="mt-1 hidden sm:flex items-center gap-1.5 text-[10px] font-mono-tabular">
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      data-testid="hud-sneak-btn"
-                      onClick={(e) => {
-                        e.currentTarget.blur();
-                        engineRef.current?.toggleSneak(0);
-                      }}
-                      className={`pointer-events-auto px-1.5 py-0.5 rounded border cursor-pointer ${
-                        hud.isSneaking
-                          ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200 font-bold'
-                          : 'bg-slate-900 border-slate-700 text-slate-400'
-                      }`}
-                    >
-                      {hud.isSneaking ? 'SNEAKING' : '[C] Sneak'}
-                    </button>
-                    {hud.isHiding && (
-                      <span data-testid="hud-hiding-badge" className="text-emerald-300 font-bold inline-flex items-center gap-0.5">
-                        <EyeOff className="w-3 h-3" /> HIDDEN
-                      </span>
-                    )}
-                    {hud.isClimbing && (
-                      <span data-testid="hud-climbing-badge" className="text-amber-300 font-bold">
-                        CLIMB {Math.round(hud.climbProgress * 100)}%
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="h-6 sm:h-9 w-px bg-slate-700/70" />
-
-                {/* HP & Medkit Trauma Shield */}
-                <div className="min-w-[42px] sm:min-w-[116px]">
-                  <div className="flex items-baseline justify-between gap-1 sm:gap-2">
-                    <span className="inline-flex items-center gap-1 text-[9.5px] sm:text-[10px] font-mono-tabular uppercase tracking-wider text-rose-300">
-                      <HeartPulse className="w-3 h-3 shrink-0" />
-                      <span className="hidden sm:inline">Vitals</span>
-                    </span>
-                    <span
-                      data-testid="hud-hp"
-                      className={`text-[11px] sm:text-xs font-mono-tabular font-bold leading-none ${
-                        hud.hp <= 45 ? 'text-rose-400' : 'text-emerald-300'
-                      }`}
-                    >
-                      {hud.hp}
-                      <span className="hidden sm:inline">/{hud.maxHp}</span>
-                    </span>
-                  </div>
-                  <div className="mt-1 h-1.5 w-full rounded-sm bg-slate-800 overflow-hidden">
-                    <div
-                      className={`h-full transition-[width] duration-150 ${
-                        hud.hp <= 45 ? 'bg-rose-500' : 'bg-emerald-400'
-                      }`}
-                      style={{
-                        width: `${Math.max(0, Math.min(100, (hud.hp / Math.max(1, hud.maxHp)) * 100))}%`,
-                      }}
-                    />
-                  </div>
-                  <div className="mt-1 hidden sm:flex items-center justify-between gap-1.5 text-[10px] font-mono-tabular">
-                    <span data-testid="hud-medkits" className="text-rose-200 font-bold">
-                      Kit ×{hud.medkits}
-                    </span>
-                    {hud.medkitShieldSeconds > 0 ? (
-                      <span
-                        data-testid="hud-medkit-shield"
-                        className="text-emerald-300 font-bold"
-                      >
-                        SHIELD {hud.medkitShieldSeconds}s
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        tabIndex={-1}
-                        data-testid="hud-medkit-btn"
-                        disabled={hud.medkits <= 0}
-                        onClick={(e) => {
-                          e.currentTarget.blur();
-                          engineRef.current?.triggerUseMedkit(0);
-                        }}
-                        className={`pointer-events-auto underline cursor-pointer ${
-                          hud.medkits > 0
-                            ? 'text-rose-300 hover:text-rose-200 font-bold'
-                            : 'text-slate-500 cursor-default no-underline'
-                        }`}
-                      >
-                        [T] Heal
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="hidden lg:block h-9 w-px bg-slate-700/70" />
-
-                {/* High-Voltage Fuses + Chapter Tasks */}
-                <div className="hidden lg:block">
-                  <div className="flex items-center gap-2">
-                    <FuseIcon active={hud.fuses > 0} />
-                    <span data-testid="hud-fuses" className="text-xs font-mono-tabular font-bold text-amber-300">
-                      Fuses: {hud.fuses}
-                    </span>
-                    <span className="text-slate-600">|</span>
-                    <span data-testid="hud-tasks" className="text-xs font-mono-tabular font-bold text-cyan-300">
-                      {hud.tasksCompleted}/{hud.totalTasks}
-                    </span>
-                  </div>
-                  <div className="mt-1.5 flex items-center gap-1">
-                    {hud.tasks.map((t) => (
-                      <TaskSocketIcon key={t.id} completed={t.completed} color="#10b981" />
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Chapter Mission & Tasks Checklist (shown on lg+ landscape tablet & desktop so portrait phone/tablet stay open) */}
-            <div className="hidden lg:block w-[300px] xl:w-[346px] px-2.5 py-1.5 rounded-md bg-[#080d1a]/90 border border-slate-700/80 text-[10px] font-mono-tabular space-y-0.5">
-              <div className="flex items-center justify-between border-b border-slate-800 pb-0.5">
-                <span data-testid="hud-chapter" className="text-sky-300 font-bold uppercase text-[10.5px]">
-                  {hud.matchVariant === 'become_key'
-                    ? `BECOME THE KEY · ${hud.playerCount}P`
-                    : `${hud.chapterTitle} · ${hud.difficulty.toUpperCase()}`}
-                </span>
-                <span className="inline-flex items-center gap-1 text-[9.5px] text-rose-400 font-bold">
-                  <ShieldAlert className="w-3 h-3" /> 1-SHOT · 3FT SIGHT
-                </span>
-              </div>
-              <div className="text-[9.5px] text-amber-200 leading-snug pb-0.5">
-                {hud.chapterObjective}
-              </div>
-              {hud.tasks.map((t) => (
-                <div
-                  key={t.id}
-                  className={`flex items-center justify-between gap-2 ${
-                    t.completed
-                      ? 'text-emerald-400 line-through opacity-75'
-                      : t.chapter === hud.chapter
-                        ? 'text-white font-semibold'
-                        : 'text-slate-400'
-                  }`}
-                >
-                  <span className="whitespace-nowrap">
-                    [Ch{t.chapter}] {t.roomName}: {t.name}
-                  </span>
-                  <span className="shrink-0">{t.completed ? 'OK' : '·'}</span>
-                </div>
-              ))}
-              <div className="pt-1 border-t border-slate-800 flex items-center justify-between text-[10px] text-slate-400">
-                <span data-testid="hud-drawers">Drawers {hud.drawersOpenedCount}/{hud.totalDrawers}</span>
-                <span data-testid="hud-time">{formatTime(hud.elapsedTime)}</span>
-                {chaserAlert && (
-                  <span
-                    data-testid="hud-chase-alert"
-                    className={`font-bold animate-pulse ${
-                      hud.isChased || hud.nearRedAlert ? 'text-rose-400' : 'text-amber-400'
-                    }`}
-                  >
-                    {hud.isChased
-                      ? 'KEY CHASING!'
-                      : hud.nearRedAlert
-                        ? 'KEY RED (<6.8M)'
-                        : 'KEY HUNTING NOISE!'}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {/* 10-Player Match Roster Strip when playerCount > 1 */}
-            {hud.playerCount > 1 && (
-              <div
-                data-testid="match-roster-strip"
-                className="w-[346px] px-2.5 py-1.5 rounded-md bg-[#080d1a]/90 border border-slate-700/80 text-[10px] font-mono-tabular"
-              >
-                <div className="flex items-center justify-between text-sky-300 font-bold mb-1">
-                  <span>SQUAD ROSTER ({hud.playerCount} PLAYERS)</span>
-                  <span className="text-amber-300">ALIVE: {hud.playersHud.filter((pl) => pl.alive).length}/{hud.playerCount}</span>
-                </div>
-                <div className="grid grid-cols-2 gap-1">
-                  {hud.playersHud.map((pl) => (
-                    <div
-                      key={pl.id}
-                      className={`flex items-center justify-between px-1.5 py-0.5 rounded border ${
-                        pl.isKeyHunter
-                          ? 'bg-rose-950/75 border-rose-500/70 text-rose-200'
-                          : pl.alive
-                            ? 'bg-slate-900/80 border-slate-700/70 text-slate-200'
-                            : 'bg-slate-950/80 border-slate-800 text-slate-500 line-through'
-                      }`}
-                    >
-                      <span className="truncate font-semibold">
-                        {pl.isKeyHunter ? 'KEY ' : ''}{pl.name}
-                      </span>
-                      <span className={pl.isKeyHunter ? 'text-amber-300 font-bold' : pl.alive ? 'text-emerald-400' : 'text-rose-400'}>
-                        {pl.isKeyHunter ? `${pl.catchesCount} KO` : pl.alive ? 'OK' : 'DOWN'}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {hud.statusBanner && hud.statusBanner !== `${hud.chapterTitle}: ${hud.chapterObjective}` && (
-              <div className="max-w-[372px] px-3 py-1.5 rounded-md bg-[#080d1a]/92 border border-amber-500/40 text-xs text-amber-200 font-medium">
-                {hud.statusBanner}
-              </div>
-            )}
-          </div>
-
-          {/* Top-Right Controls: Lights, Torch, Voice Mic, Volume Mixer, Mute, Pause */}
+          {/* Top-Right: Minimal Utility Cluster (Mobile Controls Toggle, Settings, Pause) */}
           <div className="absolute top-3 right-3 flex flex-col items-end gap-2 pointer-events-auto">
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 tabIndex={-1}
+                data-testid="hud-touch-toggle"
                 onClick={(e) => {
                   e.currentTarget.blur();
-                  engineRef.current?.toggleLights();
+                  const next = !mobileControlsEnabled;
+                  setTouchOverride(next);
+                  handleUpdateSettings({ touchControls: next });
                 }}
-                aria-label="Toggle Ship Lights"
+                aria-label={mobileControlsEnabled ? 'Hide Mobile Controls' : 'Show Mobile Controls'}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-2 rounded-md border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                  hud.roomLightsOn
-                    ? 'bg-amber-500/20 border-amber-400 text-amber-200'
-                    : 'bg-[#080d1a]/90 border-slate-700 text-slate-300 hover:border-slate-500'
+                  mobileControlsEnabled
+                    ? 'bg-emerald-500/22 border-emerald-400 text-emerald-200'
+                    : 'bg-[#080d1a]/88 border-slate-700 text-slate-300 hover:border-slate-500'
                 }`}
               >
-                <BulbIcon active={hud.roomLightsOn} />
-                <span className="hidden sm:inline">Lights [L]</span>
-              </button>
-
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  engineRef.current?.toggleFlashlight(0);
-                }}
-                aria-label="Toggle Flashlight"
-                className={`inline-flex items-center gap-1.5 px-2.5 py-2 rounded-md border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                  hud.flashlightOn
-                    ? 'bg-sky-500/20 border-sky-400 text-sky-200'
-                    : 'bg-[#080d1a]/90 border-slate-700 text-slate-300 hover:border-slate-500'
-                }`}
-              >
-                <FlashlightIcon active={hud.flashlightOn} />
-                <span className="hidden sm:inline">Torch [{settings.platformMode === 'vr' ? 'Y/F' : 'F'}]</span>
-              </button>
-
-              <button
-                type="button"
-                tabIndex={-1}
-                data-testid="hud-mic-btn"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onlineRef.current?.toggleMic();
-                }}
-                aria-label="Toggle Voice Chat Mic"
-                className={`hidden sm:inline-flex items-center gap-1 px-2.5 py-2 rounded-md border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                  onlineStatus.micEnabled
-                    ? onlineStatus.isSpeaking
-                      ? 'bg-emerald-500/35 border-emerald-300 text-white'
-                      : 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
-                    : 'bg-[#080d1a]/90 border-slate-700 text-slate-300 hover:border-slate-500'
-                }`}
-              >
-                {onlineStatus.micEnabled ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
-                <span>[V]</span>
-              </button>
-
-              <button
-                type="button"
-                tabIndex={-1}
-                data-testid="hud-story-btn"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  setShowStoryArchive(true);
-                }}
-                aria-label="Project Keymaker Story Logs"
-                className="hidden sm:inline-flex p-2 rounded-md bg-[#080d1a]/90 border border-slate-700 text-amber-300 hover:text-amber-200 hover:border-amber-400 transition-colors cursor-pointer"
-              >
-                <BookOpen className="w-4 h-4" />
+                <Smartphone className="w-4 h-4" />
+                <span className="hidden sm:inline">Touch</span>
               </button>
 
               <button
@@ -2057,7 +1690,7 @@ export function GameShell() {
                   setShowSettings(true);
                 }}
                 aria-label="Open Settings"
-                className="p-2 rounded-md bg-[#080d1a]/90 border border-slate-700 text-sky-300 hover:text-white hover:border-sky-400 transition-colors cursor-pointer"
+                className="p-2 rounded-md bg-[#080d1a]/88 border border-slate-700 text-sky-300 hover:text-white hover:border-sky-400 transition-colors cursor-pointer"
               >
                 <Settings className="w-4 h-4" />
               </button>
@@ -2065,82 +1698,17 @@ export function GameShell() {
               <button
                 type="button"
                 tabIndex={-1}
-                data-testid="hud-mixer-btn"
                 onClick={(e) => {
                   e.currentTarget.blur();
-                  setShowMixer((s) => !s);
-                }}
-                aria-label="Volume Mixer"
-                className={`hidden sm:inline-flex p-2 rounded-md border transition-colors cursor-pointer ${
-                  showMixer
-                    ? 'bg-sky-500/25 border-sky-400 text-white'
-                    : 'bg-[#080d1a]/90 border-slate-700 text-slate-300 hover:text-white'
-                }`}
-              >
-                <SlidersHorizontal className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={handleToggleMute}
-                aria-label={muted ? 'Unmute Audio' : 'Mute Audio'}
-                className="hidden sm:inline-flex p-2 rounded-md bg-[#080d1a]/90 border border-slate-700 text-slate-300 hover:text-white hover:border-slate-500 transition-colors cursor-pointer"
-              >
-                {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-              </button>
-
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
+                  setBackpackOpen(false);
                   engineRef.current?.setPhase('paused');
                 }}
                 aria-label="Pause Game"
-                className="p-2 rounded-md bg-[#080d1a]/90 border border-slate-700 text-slate-300 hover:text-white hover:border-slate-500 transition-colors cursor-pointer"
+                className="p-2 rounded-md bg-[#080d1a]/88 border border-slate-700 text-slate-300 hover:text-white hover:border-slate-500 transition-colors cursor-pointer"
               >
                 <Pause className="w-4 h-4" />
               </button>
             </div>
-
-            {showMixer && (
-              <div
-                data-testid="hud-volume-mixer"
-                className="w-64 p-3 rounded-md bg-[#080d1a]/96 border border-sky-500/45 shadow-xl space-y-2.5"
-              >
-                <label className="text-[11px] font-mono-tabular text-slate-200 flex flex-col gap-1">
-                  <span>Master: {Math.round(volumes.master * 100)}%</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    value={Math.round(volumes.master * 100)}
-                    onChange={(e) => setVolumes((v) => ({ ...v, master: Number(e.target.value) / 100 }))}
-                  />
-                </label>
-                <label className="text-[11px] font-mono-tabular text-slate-200 flex flex-col gap-1">
-                  <span>SFX &amp; Jumpscare: {Math.round(volumes.sfx * 100)}%</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    value={Math.round(volumes.sfx * 100)}
-                    onChange={(e) => setVolumes((v) => ({ ...v, sfx: Number(e.target.value) / 100 }))}
-                  />
-                </label>
-                <label className="text-[11px] font-mono-tabular text-slate-200 flex flex-col gap-1">
-                  <span>Voice Chat: {Math.round(volumes.voice * 100)}%</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    value={Math.round(volumes.voice * 100)}
-                    onChange={(e) => setVolumes((v) => ({ ...v, voice: Number(e.target.value) / 100 }))}
-                  />
-                </label>
-              </div>
-            )}
 
             {voiceError && (
               <div
@@ -2160,7 +1728,7 @@ export function GameShell() {
             )}
           </div>
 
-          {/* VR Stereo Visor Overlay when platformMode === 'vr' */}
+          {/* VR Stereo Visor Frame when platformMode === 'vr' */}
           {settings.platformMode === 'vr' && (
             <div
               data-testid="vr-hud-visor"
@@ -2168,24 +1736,22 @@ export function GameShell() {
               className="pointer-events-none fixed inset-0 z-10 border-[12px] border-black/45 shadow-[inset_0_0_80px_rgba(0,0,0,0.65)]"
             >
               <div className="absolute left-1/2 top-0 bottom-0 w-px bg-sky-400/20" />
-              <div className="absolute top-14 right-4 px-2.5 py-1 rounded bg-[#060d1c]/88 border border-sky-400/40 text-[10px] font-mono-tabular text-sky-200 shadow">
-                VR VISOR · 92° FOV · {vrFreeHand ? 'FREE HANDS ON' : '6-DOF TRACKING READY'}
-              </div>
+              <span className="sr-only">{vrFreeHand ? 'VR Free Hands On' : 'VR Tracking Ready'}</span>
             </div>
           )}
 
-          {/* Center Tactical Crosshair & Contextual Prompt */}
+          {/* Minimal Center Tactical Crosshair & Contextual [E] Interact Prompt */}
           {!hud.activeTask && (
             <div className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center pointer-events-none">
-              <div className="relative flex items-center justify-center w-7 h-7">
+              <div className="relative flex items-center justify-center w-6 h-6">
                 <span
                   className={`absolute left-0 w-1.5 h-0.5 rounded-full transition-colors ${
-                    hud.hoverTarget ? 'bg-amber-300' : 'bg-blue-400/80'
+                    hud.hoverTarget ? 'bg-amber-300' : 'bg-white/60'
                   }`}
                 />
                 <span
                   className={`absolute right-0 w-1.5 h-0.5 rounded-full transition-colors ${
-                    hud.hoverTarget ? 'bg-amber-300' : 'bg-rose-400/80'
+                    hud.hoverTarget ? 'bg-amber-300' : 'bg-white/60'
                   }`}
                 />
                 <span
@@ -2200,14 +1766,12 @@ export function GameShell() {
                 />
                 <div
                   className={`w-1.5 h-1.5 rounded-full transition-transform duration-100 ${
-                    hud.hoverTarget
-                      ? 'bg-amber-300 scale-125'
-                      : 'bg-white/85 scale-100'
+                    hud.hoverTarget ? 'bg-amber-300 scale-125' : 'bg-white/85 scale-100'
                   }`}
                 />
               </div>
               {hud.hoverTarget && (
-                <div className="mt-5 flex flex-col items-center text-center pointer-events-auto">
+                <div className="mt-4 flex flex-col items-center text-center pointer-events-auto">
                   <button
                     type="button"
                     tabIndex={-1}
@@ -2215,40 +1779,35 @@ export function GameShell() {
                       e.currentTarget.blur();
                       engineRef.current?.triggerInteract(0);
                     }}
-                    className="px-3.5 py-1.5 rounded-md bg-[#080d1a]/92 border border-amber-400/60 text-xs font-semibold text-amber-200 hover:bg-amber-500/20 cursor-pointer whitespace-nowrap"
+                    className="px-3 py-1 rounded-md bg-[#080d1a]/90 border border-amber-400/65 text-xs font-semibold text-amber-200 hover:bg-amber-500/20 cursor-pointer whitespace-nowrap"
                   >
                     [E] {hud.hoverTarget.prompt}
                   </button>
-                  <span className="mt-1 text-[11px] text-slate-300 hud-stroke">
-                    {hud.hoverTarget.sublabel}
-                  </span>
                 </div>
               )}
             </div>
           )}
 
-          {/* SPOKEN CHARACTER DIALOG PANEL (Commander Vance / Audio Tapes / Urgent Comms) */}
+          {/* SPOKEN CHARACTER DIALOG PANEL */}
           {hud.activeDialog && !hud.activeTask && (
             <div
               data-testid="dialog-box"
-              className={`fixed left-1/2 -translate-x-1/2 z-30 w-[min(92vw,560px)] pointer-events-auto ${
-                settings.platformMode === 'mobile' || settings.touchControls
-                  ? 'bottom-[232px] xl:bottom-24'
-                  : 'bottom-24'
+              className={`fixed left-1/2 -translate-x-1/2 z-30 w-[min(92vw,520px)] pointer-events-auto ${
+                mobileControlsVisible ? 'bottom-40 sm:bottom-6' : 'bottom-4'
               }`}
             >
               <div
                 data-testid="story-caption"
                 className={`rounded-lg px-3.5 py-2 shadow-2xl border flex items-start gap-3 ${
                   hud.activeDialog.tone === 'urgent'
-                    ? 'bg-[#1a0910]/95 border-rose-500/75 text-rose-100'
+                    ? 'bg-[#1a0910]/94 border-rose-500/75 text-rose-100'
                     : hud.activeDialog.tone === 'tape'
-                      ? 'bg-[#120e06]/95 border-amber-400/75 text-amber-100'
-                      : 'bg-[#060d1c]/95 border-sky-400/75 text-sky-50'
+                      ? 'bg-[#120e06]/94 border-amber-400/75 text-amber-100'
+                      : 'bg-[#060d1c]/94 border-sky-400/75 text-sky-50'
                 }`}
               >
                 <div
-                  className={`w-10 h-10 rounded-md shrink-0 flex flex-col items-center justify-center border font-mono-tabular text-[10px] font-black tracking-tight ${
+                  className={`w-9 h-9 rounded-md shrink-0 flex flex-col items-center justify-center border font-mono-tabular text-[9px] font-black tracking-tight ${
                     hud.activeDialog.tone === 'urgent'
                       ? 'bg-rose-500/25 border-rose-400 text-rose-200'
                       : hud.activeDialog.tone === 'tape'
@@ -2256,7 +1815,7 @@ export function GameShell() {
                         : 'bg-sky-500/25 border-sky-400 text-sky-200'
                   }`}
                 >
-                  <Radio className="w-4 h-4 mb-0.5" />
+                  <Radio className="w-3.5 h-3.5 mb-0.5" />
                   <span>{hud.activeDialog.tone === 'tape' ? 'TAPE' : 'LIVE'}</span>
                 </div>
 
@@ -2273,7 +1832,7 @@ export function GameShell() {
                     <div className="flex items-center gap-1.5 shrink-0">
                       {hud.dialogQueueCount > 0 && (
                         <span className="text-[10px] font-mono-tabular text-sky-300">
-                          +{hud.dialogQueueCount} more
+                          +{hud.dialogQueueCount}
                         </span>
                       )}
                       <button
@@ -2291,7 +1850,7 @@ export function GameShell() {
                       </button>
                     </div>
                   </div>
-                  <p className="mt-1 text-xs md:text-[13px] leading-snug text-slate-100">
+                  <p className="mt-1 text-xs leading-snug text-slate-100">
                     “{hud.activeDialog.text}”
                   </p>
                 </div>
@@ -2299,151 +1858,49 @@ export function GameShell() {
             </div>
           )}
 
-          {/* Bottom-Left Waypoint Compass + Held Cargo Indicator */}
-          <div className="absolute bottom-3 left-3 flex flex-col gap-1.5 pointer-events-none max-w-[92vw] sm:max-w-none">
-            {hud.grabbedPropLabel && (
-              <div
-                data-testid="held-prop-badge"
-                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md bg-sky-700/92 border border-sky-300 text-xs font-mono-tabular font-bold text-white shadow-lg"
-              >
-                <Package className="w-4 h-4 shrink-0" />
-                <span className="truncate">HOLDING BY HAND: {hud.grabbedPropLabel} · [Click / G] Throw</span>
-              </div>
-            )}
-            <div className="inline-flex items-center gap-2 px-2.5 sm:px-3 py-1.5 rounded-md bg-[#080d1a]/88 border border-slate-700 text-[10.5px] sm:text-[11px] font-mono-tabular text-slate-300">
-              <Compass className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="truncate">Target: {hud.guide.waypointLabel}</span>
-            </div>
-            {settings.platformMode === 'console' && (
-              <div
-                data-testid="console-glyph-bar"
-                className="inline-flex items-center gap-2 px-2.5 py-1 rounded bg-[#080d1a]/92 border border-indigo-400/50 text-[10.5px] font-mono-tabular text-indigo-200"
-              >
-                <Gamepad2 className="w-3.5 h-3.5 text-indigo-300" />
-                <span>✕ Act · ○ Sneak · □ Interact/Reload · △ Weapon · R1 Grab · R2 Fire · L1 Torch</span>
-              </div>
-            )}
-            {settings.platformMode === 'vr' && (
-              <div
-                data-testid="vr-controls-bar"
-                className="pointer-events-auto flex flex-wrap items-center gap-2 px-2.5 py-1.5 rounded bg-[#071122]/94 border border-sky-400/55 text-[10.5px] font-mono-tabular text-sky-100 shadow-lg"
-              >
-                <Glasses className="w-3.5 h-3.5 text-sky-300 shrink-0" />
-                <span>L-Stick Move · [Y] Flashlight · [X/A/E] Act · [Trig] Grab/Fire · [B/Q] Weapon</span>
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  data-testid="vr-free-hands-toggle"
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    engineRef.current?.toggleVrFreeHandMode();
-                  }}
-                  className={`px-2 py-0.5 rounded border text-[10px] font-bold cursor-pointer transition-colors ${
-                    vrFreeHand
-                      ? 'bg-sky-500 border-sky-300 text-slate-950'
-                      : 'bg-[#0b162a] border-sky-500/60 text-sky-200 hover:border-sky-300'
-                  }`}
-                >
-                  [Z] Move Hands: {vrFreeHand ? 'ON' : 'HOLD R-DRAG / LB'}
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Bottom-Right Arsenal Bar (Bare Hands [1] + 4 Guns [2-5]) OR Key Hunter Claws Bar */}
-          {hud.isPlayerKey ? (
-            <div
-              data-testid="hud-key-abilities"
-              className="absolute bottom-4 right-4 flex items-center gap-2 pointer-events-auto"
+          {/* Desktop Bottom-Right Backpack Button (on Mobile, Bag button sits inside MobileTouchControls) */}
+          {!mobileControlsVisible && !hud.activeTask && (
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="hud-backpack-btn"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                setBackpackOpen((prev) => !prev);
+              }}
+              className={`pointer-events-auto fixed bottom-4 right-4 z-20 inline-flex items-center gap-2 px-3.5 py-2.5 rounded-md border text-xs font-display font-bold shadow-xl cursor-pointer transition-colors whitespace-nowrap ${
+                backpackOpen
+                  ? 'bg-amber-400 border-amber-200 text-slate-950'
+                  : 'bg-[#080d1a]/92 border-sky-500/50 text-sky-100 hover:border-sky-300'
+              }`}
             >
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  engineRef.current?.triggerInteract(0);
-                }}
-                className="flex items-center gap-2 px-3 py-2 rounded-md border bg-[#1a0810]/94 border-rose-500 text-rose-100 text-xs font-mono-tabular font-bold cursor-pointer"
-              >
-                <Crosshair className="w-4 h-4 text-amber-300" />
-                <span>[E] Heat-Sense {hud.keySenseCooldown > 0 ? `(${Math.ceil(hud.keySenseCooldown)}s)` : 'Ready'}</span>
-              </button>
-              <div className="flex items-center gap-2 px-3 py-2 rounded-md border bg-rose-600/90 border-amber-300 text-white text-xs font-mono-tabular font-bold">
-                <Skull className="w-4 h-4" />
-                <span>[Click / Space] Lunge Catch (1-Shot)</span>
-              </div>
-            </div>
-          ) : (
-            <div
-              data-testid="hud-arsenal-bar"
-              className="hidden sm:flex absolute bottom-3 right-3 flex-wrap items-center justify-end gap-1.5 pointer-events-auto max-w-[680px]"
-            >
-              <button
-                type="button"
-                tabIndex={-1}
-                data-testid="hud-hands-slot"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  engineRef.current?.selectSlot(1, 0);
-                  engineRef.current?.triggerHandAction(0, 'right');
-                }}
-                className={`flex items-center gap-1.5 px-2.5 py-2 rounded-md border text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                  hud.activeSlot === 1
-                    ? 'bg-slate-800/95 border-amber-400 text-white'
-                    : 'bg-[#080d1a]/90 border-slate-700 text-slate-300 hover:text-white'
-                }`}
-              >
-                <HandsIcon hand="left" active={hud.activeSlot === 1} />
-                <HandsIcon hand="right" active={hud.activeSlot === 1} />
-                <span>
-                  {hud.grabbedPropLabel
-                    ? `[G] Throw ${hud.grabbedPropLabel}`
-                    : '[1] Bare Hands'}
-                </span>
-              </button>
-
-              {ARSENAL_ORDER.map((wk) => {
-                const def = WEAPON_DEFS[wk];
-                const unlocked = hud.weaponsUnlocked.includes(wk);
-                const isActive = unlocked && hud.activeSlot === def.slot;
-                return (
-                  <button
-                    key={wk}
-                    type="button"
-                    tabIndex={-1}
-                    disabled={!unlocked}
-                    data-testid={`hud-gun-slot-${def.slot}`}
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      engineRef.current?.selectSlot(def.slot, 0);
-                    }}
-                    className={`flex items-center gap-1.5 px-2.5 py-2 rounded-md border text-[11px] font-mono-tabular font-bold transition-colors whitespace-nowrap shrink-0 ${
-                      !unlocked
-                        ? 'bg-[#080d1a]/70 border-slate-800 text-slate-500 cursor-not-allowed'
-                        : isActive
-                          ? 'bg-slate-800/95 border-sky-400 text-white cursor-pointer shadow'
-                          : 'bg-[#080d1a]/90 border-slate-700 text-slate-300 hover:text-white cursor-pointer'
-                    }`}
-                  >
-                    {renderWeaponIcon(wk, unlocked && isActive)}
-                    <span>
-                      [{def.slot}] {def.shortName}
-                    </span>
-                  </button>
-                );
-              })}
-
-              <div
-                data-testid="hud-ammo-counter"
-                className="px-2.5 py-2 rounded-md bg-[#080d1a]/94 border border-sky-500/45 text-[11px] font-mono-tabular font-bold text-amber-300"
-              >
-                AMMO: {hud.ammo}/{hud.maxAmmo}
-              </div>
-            </div>
+              <Backpack className="w-4 h-4" />
+              <span>Backpack [B]</span>
+              <span className="font-mono-tabular opacity-80">· {backpackSummary.totalItems}</span>
+            </button>
           )}
 
+          {/* Collapsible Backpack Drawer */}
+          <BackpackPanel
+            hud={hud}
+            open={backpackOpen && !hud.activeTask}
+            mobileControlsVisible={mobileControlsVisible}
+            onClose={() => setBackpackOpen(false)}
+            onSelectSlot={(slot) => {
+              engineRef.current?.selectSlot(slot, 0);
+              if (slot === 1) {
+                engineRef.current?.triggerHandAction(0, 'right');
+              }
+            }}
+            onUseMedkit={() => engineRef.current?.triggerUseMedkit(0)}
+            onReloadBattery={() => engineRef.current?.triggerReloadBattery(0)}
+            onToggleFlashlight={() => engineRef.current?.toggleFlashlight(0)}
+            onToggleLights={() => engineRef.current?.toggleLights()}
+            onTriggerKeySense={() => engineRef.current?.triggerInteract(0)}
+          />
+
           {/* Mobile & Tablet On-Screen Dual-Stick Touch Controller */}
-          {(settings.platformMode === 'mobile' || settings.touchControls) && !hud.activeTask && (
+          {mobileControlsVisible && (
             <MobileTouchControls
               hasGunActive={hud.activeSlot >= 2}
               isKeyHunter={hud.isPlayerKey}
@@ -2452,6 +1909,8 @@ export function GameShell() {
               torchOn={hud.flashlightOn}
               sneaking={hud.isSneaking}
               holdingProp={Boolean(hud.grabbedPropLabel)}
+              backpackOpen={backpackOpen}
+              backpackCount={backpackSummary.totalItems}
               medkits={hud.medkits}
               medkitShieldSeconds={hud.medkitShieldSeconds}
               onMoveInput={(fwd, str, spr, snk) => {
@@ -2475,8 +1934,8 @@ export function GameShell() {
               onCycleWeapon={() => {
                 engineRef.current?.cycleWeaponSlot(0, 1);
               }}
-              onReload={() => {
-                engineRef.current?.triggerReloadBattery(0);
+              onToggleBackpack={() => {
+                setBackpackOpen((prev) => !prev);
               }}
               onUseMedkit={() => {
                 engineRef.current?.triggerUseMedkit(0);

@@ -86,10 +86,17 @@ export const PLATFORM_CONTROL_TABLE: ControlTableRow[] = [
   },
   {
     action: 'Medkit / Shield',
-    pc: 'T / HUD Tap',
-    mobile: 'Medkit Button',
-    vr: 'T / HUD Tap',
-    console: 'HUD Tap / T',
+    pc: 'T / Backpack Tap',
+    mobile: 'Bag / Kit Button',
+    vr: 'T / Backpack Tap',
+    console: 'Backpack / T',
+  },
+  {
+    action: 'Backpack',
+    pc: 'B / Backpack Btn',
+    mobile: 'Bag Button',
+    vr: 'B / Backpack Btn',
+    console: 'Backpack / B',
   },
 ];
 

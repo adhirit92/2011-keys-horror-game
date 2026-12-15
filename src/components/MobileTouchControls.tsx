@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Backpack,
   Crosshair,
   Eye,
   Flashlight,
   Footprints,
   Hand,
   HeartPulse,
-  RefreshCw,
   Repeat,
   Zap,
 } from 'lucide-react';
@@ -20,6 +20,8 @@ interface MobileTouchControlsProps {
   torchOn: boolean;
   sneaking: boolean;
   holdingProp: boolean;
+  backpackOpen: boolean;
+  backpackCount: number;
   medkits: number;
   medkitShieldSeconds: number;
   onMoveInput: (forward: number, strafe: number, sprintHeld: boolean, sneakHeld: boolean) => void;
@@ -29,7 +31,7 @@ interface MobileTouchControlsProps {
   onToggleTorch: () => void;
   onToggleSneak: () => void;
   onCycleWeapon: () => void;
-  onReload: () => void;
+  onToggleBackpack: () => void;
   onUseMedkit: () => void;
 }
 
@@ -43,6 +45,8 @@ export function MobileTouchControls({
   torchOn,
   sneaking,
   holdingProp,
+  backpackOpen,
+  backpackCount,
   medkits,
   medkitShieldSeconds,
   onMoveInput,
@@ -52,7 +56,7 @@ export function MobileTouchControls({
   onToggleTorch,
   onToggleSneak,
   onCycleWeapon,
-  onReload,
+  onToggleBackpack,
   onUseMedkit,
 }: MobileTouchControlsProps) {
   const stickRef = useRef<HTMLDivElement | null>(null);
@@ -121,11 +125,11 @@ export function MobileTouchControls({
       data-testid="mobile-touch-controls"
       className="fixed inset-0 z-20 pointer-events-none select-none"
     >
-      {/* Right-Half Touch Camera Look Surface (transparent, multi-touch safe) */}
+      {/* Right-Half Touch Camera Look Surface */}
       <div
         data-testid="mobile-look-pad"
         aria-label="Touch Look Pad"
-        className="pointer-events-auto fixed right-0 top-16 bottom-24 w-[48vw] sm:w-[44vw] touch-none"
+        className="pointer-events-auto fixed right-0 top-14 bottom-28 w-[54vw] sm:w-[46vw] touch-none"
         onPointerDown={(e) => {
           if (lookPointerId.current !== null) return;
           lookPointerId.current = e.pointerId;
@@ -153,7 +157,7 @@ export function MobileTouchControls({
       />
 
       {/* Left Virtual Analog Movement Thumbstick */}
-      <div className="pointer-events-auto fixed bottom-16 left-2.5 sm:bottom-20 sm:left-6 flex flex-col items-center gap-2 touch-none">
+      <div className="pointer-events-auto fixed bottom-4 left-3 sm:bottom-6 sm:left-6 flex flex-col items-center touch-none">
         <div
           ref={stickRef}
           data-testid="mobile-move-stick"
@@ -175,10 +179,10 @@ export function MobileTouchControls({
           onPointerCancel={(e) => {
             if (stickPointerId.current === e.pointerId) resetStick();
           }}
-          className={`relative w-24 h-24 sm:w-32 sm:h-32 rounded-full border-2 flex items-center justify-center touch-none transition-colors ${
+          className={`relative w-24 h-24 sm:w-30 sm:h-30 rounded-full border-2 flex items-center justify-center touch-none transition-colors ${
             outerSprintActive || sprintLocked
-              ? 'bg-[#071122]/85 border-amber-400/80'
-              : 'bg-[#060c1a]/75 border-sky-400/55'
+              ? 'bg-[#071122]/80 border-amber-400/80'
+              : 'bg-[#060c1a]/70 border-sky-400/50'
           }`}
         >
           <span className="absolute top-1.5 text-[8.5px] sm:text-[9px] font-mono-tabular uppercase tracking-wider text-sky-300/75">
@@ -197,13 +201,34 @@ export function MobileTouchControls({
         </div>
       </div>
 
-      {/* Right Thumb Action & Combat Cluster */}
+      {/* Right Thumb Action Cluster */}
       <div
         data-testid="mobile-action-pad"
-        className="pointer-events-auto fixed bottom-16 right-2.5 sm:bottom-20 sm:right-6 z-20 flex flex-col items-end gap-1.5 sm:gap-2 touch-none"
+        className="pointer-events-auto fixed bottom-4 right-3 sm:bottom-6 sm:right-6 z-20 flex flex-col items-end gap-1.5 touch-none"
       >
-        {/* Top utility row: Torch, Sneak, Sprint, Reload */}
+        {/* Top utility row: Torch, Sneak, Sprint, (Quick Kit if held), Bag */}
         <div className="flex items-center gap-1 sm:gap-1.5">
+          {!isKeyHunter && (medkits > 0 || medkitShieldSeconds > 0) && (
+            <button
+              type="button"
+              data-testid="mobile-btn-medkit"
+              aria-label="Use Bio-Medkit"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                onUseMedkit();
+              }}
+              className={`min-w-[42px] sm:min-w-[46px] h-10 px-1.5 rounded-md border text-[9.5px] font-mono-tabular font-bold flex flex-col items-center justify-center cursor-pointer ${
+                medkitShieldSeconds > 0
+                  ? 'bg-emerald-500 border-emerald-200 text-slate-950'
+                  : 'bg-rose-950/92 border-rose-400 text-rose-100'
+              }`}
+            >
+              <HeartPulse className="w-3.5 h-3.5" />
+              <span>{medkitShieldSeconds > 0 ? `${medkitShieldSeconds}s` : `Kit×${medkits}`}</span>
+            </button>
+          )}
+
           <button
             type="button"
             data-testid="mobile-btn-torch"
@@ -213,7 +238,7 @@ export function MobileTouchControls({
               e.preventDefault();
               onToggleTorch();
             }}
-            className={`min-w-[42px] sm:min-w-[48px] h-10 sm:h-11 px-1.5 sm:px-2.5 rounded-md border text-[9.5px] sm:text-[10px] font-mono-tabular font-bold flex flex-col items-center justify-center cursor-pointer ${
+            className={`min-w-[42px] sm:min-w-[46px] h-10 px-1.5 rounded-md border text-[9.5px] font-mono-tabular font-bold flex flex-col items-center justify-center cursor-pointer ${
               torchOn
                 ? 'bg-sky-500 border-sky-200 text-slate-950'
                 : 'bg-[#080f20]/90 border-slate-600 text-slate-200'
@@ -232,7 +257,7 @@ export function MobileTouchControls({
               e.preventDefault();
               onToggleSneak();
             }}
-            className={`min-w-[42px] sm:min-w-[48px] h-10 sm:h-11 px-1.5 sm:px-2.5 rounded-md border text-[9.5px] sm:text-[10px] font-mono-tabular font-bold flex flex-col items-center justify-center cursor-pointer ${
+            className={`min-w-[42px] sm:min-w-[46px] h-10 px-1.5 rounded-md border text-[9.5px] font-mono-tabular font-bold flex flex-col items-center justify-center cursor-pointer ${
               sneaking
                 ? 'bg-emerald-500 border-emerald-200 text-slate-950'
                 : 'bg-[#080f20]/90 border-slate-600 text-slate-200'
@@ -251,7 +276,7 @@ export function MobileTouchControls({
               e.preventDefault();
               setSprintLocked((prev) => !prev);
             }}
-            className={`min-w-[42px] sm:min-w-[48px] h-10 sm:h-11 px-1.5 sm:px-2.5 rounded-md border text-[9.5px] sm:text-[10px] font-mono-tabular font-bold flex flex-col items-center justify-center cursor-pointer ${
+            className={`min-w-[42px] sm:min-w-[46px] h-10 px-1.5 rounded-md border text-[9.5px] font-mono-tabular font-bold flex flex-col items-center justify-center cursor-pointer ${
               sprintLocked
                 ? 'bg-amber-400 border-amber-100 text-slate-950'
                 : 'bg-[#080f20]/90 border-slate-600 text-slate-200'
@@ -263,45 +288,26 @@ export function MobileTouchControls({
 
           <button
             type="button"
-            data-testid="mobile-btn-reload"
-            aria-label="Swap Battery or Reload"
+            data-testid="mobile-btn-bag"
+            aria-label="Toggle Backpack"
             onPointerDown={(e) => {
               e.stopPropagation();
               e.preventDefault();
-              onReload();
+              onToggleBackpack();
             }}
-            className="min-w-[42px] sm:min-w-[48px] h-10 sm:h-11 px-1.5 sm:px-2.5 rounded-md border bg-[#080f20]/90 border-slate-600 text-slate-200 active:bg-slate-700 text-[9.5px] sm:text-[10px] font-mono-tabular font-bold flex flex-col items-center justify-center cursor-pointer"
+            className={`min-w-[42px] sm:min-w-[46px] h-10 px-1.5 rounded-md border text-[9.5px] font-mono-tabular font-bold flex flex-col items-center justify-center cursor-pointer ${
+              backpackOpen
+                ? 'bg-amber-400 border-amber-100 text-slate-950'
+                : 'bg-[#080f20]/90 border-sky-500/60 text-sky-200'
+            }`}
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Reload</span>
+            <Backpack className="w-3.5 h-3.5" />
+            <span>Bag{backpackCount > 0 ? `·${backpackCount}` : ''}</span>
           </button>
         </div>
 
         {/* Lower primary combat/interaction buttons */}
         <div className="flex items-end gap-1.5 sm:gap-2">
-          {!isKeyHunter && (
-            <button
-              type="button"
-              data-testid="mobile-btn-medkit"
-              aria-label="Use Bio-Medkit"
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                onUseMedkit();
-              }}
-              className={`w-11 h-12 sm:w-14 sm:h-14 rounded-lg border text-[9.5px] sm:text-[10px] font-mono-tabular font-bold flex flex-col items-center justify-center cursor-pointer ${
-                medkitShieldSeconds > 0
-                  ? 'bg-emerald-500 border-emerald-200 text-slate-950'
-                  : medkits > 0
-                    ? 'bg-rose-950/92 border-rose-400 text-rose-100'
-                    : 'bg-[#091224]/92 border-rose-500/45 text-rose-200/80'
-              }`}
-            >
-              <HeartPulse className="w-3.5 h-3.5 sm:w-4 sm:h-4 mb-0.5" />
-              <span>{medkitShieldSeconds > 0 ? `Shd ${medkitShieldSeconds}s` : `Kit×${medkits}`}</span>
-            </button>
-          )}
-
           <button
             type="button"
             data-testid="mobile-btn-weapon"
@@ -311,7 +317,7 @@ export function MobileTouchControls({
               e.preventDefault();
               onCycleWeapon();
             }}
-            className="w-11 h-12 sm:w-14 sm:h-14 rounded-lg border bg-[#091224]/92 border-indigo-400/65 text-indigo-100 active:bg-indigo-600 text-[9.5px] sm:text-[10px] font-mono-tabular font-bold flex flex-col items-center justify-center cursor-pointer"
+            className="w-11 h-12 sm:w-13 sm:h-13 rounded-lg border bg-[#091224]/92 border-indigo-400/65 text-indigo-100 active:bg-indigo-600 text-[9.5px] sm:text-[10px] font-mono-tabular font-bold flex flex-col items-center justify-center cursor-pointer"
           >
             <Repeat className="w-3.5 h-3.5 sm:w-4 sm:h-4 mb-0.5" />
             <span>Swap</span>
@@ -326,7 +332,7 @@ export function MobileTouchControls({
               e.preventDefault();
               onInteract();
             }}
-            className={`w-12 h-13 sm:w-15 sm:h-15 rounded-lg border text-[10.5px] sm:text-[11px] font-display font-bold flex flex-col items-center justify-center cursor-pointer transition-colors ${
+            className={`w-12 h-13 sm:w-14 sm:h-14 rounded-lg border text-[10.5px] sm:text-[11px] font-display font-bold flex flex-col items-center justify-center cursor-pointer transition-colors ${
               hasHoverPrompt
                 ? 'bg-amber-400 border-amber-100 text-slate-950 shadow-lg'
                 : 'bg-[#091224]/92 border-amber-400/60 text-amber-200 active:bg-amber-500/30'
@@ -345,7 +351,7 @@ export function MobileTouchControls({
               e.preventDefault();
               onPrimaryAction();
             }}
-            className={`w-14 h-14 sm:w-18 sm:h-18 rounded-xl border-2 text-[11px] sm:text-xs font-display font-bold flex flex-col items-center justify-center cursor-pointer shadow-lg ${
+            className={`w-14 h-14 sm:w-16 sm:h-16 rounded-xl border-2 text-[11px] sm:text-xs font-display font-bold flex flex-col items-center justify-center cursor-pointer shadow-lg ${
               isKeyHunter || hasGunActive
                 ? 'bg-rose-600/95 border-rose-200 text-white active:bg-rose-500'
                 : 'bg-sky-500/95 border-sky-200 text-slate-950 active:bg-sky-400'

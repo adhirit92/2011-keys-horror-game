@@ -199,7 +199,9 @@ function createPlayerState(
     bobDistance: 0,
     hasHands: !isKeyHunter,
     grabbedPropId: null,
+    leftGrabbedPropId: null,
     handReachTimer: 0,
+    leftHandReachTimer: 0,
     activeHand: 'right',
     handReachX: 0,
     handReachY: 1,
@@ -759,7 +761,7 @@ export function findLookTargetForPlayer(state: SimulationState, p: PlayerState):
   }
 
   // Movable Heavy Props (Physical Hands carry within arm reach!)
-  if (!p.grabbedPropId) {
+  if (!p.grabbedPropId || !p.leftGrabbedPropId) {
     for (const mp of movableProps) {
       if (mp.heldByPlayerId !== null) continue;
       const pad = mp.halfSize + 0.25;
@@ -1050,19 +1052,143 @@ export function findLookTargetForPlayer(state: SimulationState, p: PlayerState):
     };
   }
 
-  if (!bestTarget && p.grabbedPropId) {
-    const held = movableProps.find((m) => m.id === p.grabbedPropId);
+  if (!bestTarget && (p.grabbedPropId || p.leftGrabbedPropId)) {
+    const heldId = p.grabbedPropId ?? p.leftGrabbedPropId;
+    const held = movableProps.find((m) => m.id === heldId);
     if (held) {
       return {
         kind: 'prop',
         id: held.id,
         prompt: `Throw / Drop ${held.label}`,
-        sublabel: 'Left Click to THROW at Keys · [E] to Drop onto Weight Pad',
+        sublabel: 'Click / Release to THROW · [E] to Drop onto Weight Pad',
       };
     }
   }
 
   return bestTarget;
+}
+
+export interface HandPickCandidate {
+  kind: 'prop' | 'loot' | 'climb_fuse' | 'drawer' | 'switch' | 'story_log';
+  id: string;
+  label: string;
+  dist: number;
+  x: number;
+  y: number;
+  z: number;
+}
+
+export function findHandPickTarget(
+  state: SimulationState,
+  p: PlayerState,
+  handPos: { x: number; y: number; z: number },
+  handDir: { x: number; y: number; z: number },
+): HandPickCandidate | null {
+  const dirLen = Math.hypot(handDir.x, handDir.y, handDir.z) || 1;
+  const dx = handDir.x / dirLen;
+  const dy = handDir.y / dirLen;
+  const dz = handDir.z / dirLen;
+
+  let best: HandPickCandidate | null = null;
+  let bestScore = Infinity;
+
+  const consider = (cand: HandPickCandidate, score: number) => {
+    if (score < bestScore) {
+      bestScore = score;
+      best = cand;
+    }
+  };
+
+  // 1) Movable props (crates, power cubes, fuel barrels, debris)
+  for (const mp of state.movableProps) {
+    if (mp.heldByPlayerId !== null) continue;
+    const cy = mp.y + mp.height * 0.5;
+    const dist = Math.hypot(mp.x - handPos.x, cy - handPos.y, mp.z - handPos.z);
+    if (dist <= mp.radius + 1.15) {
+      consider({ kind: 'prop', id: mp.id, label: mp.label, dist, x: mp.x, y: cy, z: mp.z }, dist * 0.45);
+      continue;
+    }
+    const pad = mp.halfSize + 0.3;
+    const hitT = intersectRayBox(
+      handPos.x,
+      handPos.y,
+      handPos.z,
+      dx,
+      dy,
+      dz,
+      mp.x - pad,
+      mp.x + pad,
+      mp.y - 0.1,
+      mp.y + mp.height + 0.25,
+      mp.z - pad,
+      mp.z + pad,
+    );
+    if (hitT !== null && hitT <= 3.8) {
+      consider({ kind: 'prop', id: mp.id, label: mp.label, dist: hitT, x: mp.x, y: cy, z: mp.z }, hitT);
+    }
+  }
+
+  // 2) Loose or open-drawer loot (Medkits, Batteries, Guns, Ammo)
+  for (const item of state.loot) {
+    if (item.collected) continue;
+    if (item.drawerId) {
+      const parentDrawer = state.drawers.find((d) => d.id === item.drawerId);
+      if (!parentDrawer || parentDrawer.openProgress < 0.45) continue;
+    }
+    const pos = getLootWorldPos(item, state.drawers);
+    const dist = Math.hypot(pos.x - handPos.x, pos.y - handPos.y, pos.z - handPos.z);
+    if (dist <= 1.05) {
+      consider({ kind: 'loot', id: item.id, label: item.label, dist, x: pos.x, y: pos.y, z: pos.z }, dist * 0.4);
+      continue;
+    }
+    const hitT = intersectRaySphere(handPos.x, handPos.y, handPos.z, dx, dy, dz, pos.x, pos.y + 0.04, pos.z, 0.42);
+    if (hitT !== null && hitT <= 3.6) {
+      consider({ kind: 'loot', id: item.id, label: item.label, dist: hitT, x: pos.x, y: pos.y, z: pos.z }, hitT * 0.92);
+    }
+  }
+
+  // 3) Climb fuses within reach
+  for (const rig of state.climbRigs) {
+    if (rig.fuseCollected) continue;
+    const fy = rig.topY + 0.95;
+    const dist = Math.hypot(rig.topX - handPos.x, fy - handPos.y, rig.topZ - handPos.z);
+    if (dist <= 1.45) {
+      consider(
+        { kind: 'climb_fuse', id: rig.id, label: rig.fuseLabel, dist, x: rig.topX, y: fy, z: rig.topZ },
+        dist * 0.5,
+      );
+    }
+  }
+
+  // 4) Drawers (pull open / push shut)
+  for (const drawer of state.drawers) {
+    const lx = drawer.worldX + drawer.slideDirX * drawer.openProgress * 0.45;
+    const lz = drawer.worldZ + drawer.slideDirZ * drawer.openProgress * 0.45;
+    const dist = Math.hypot(lx - handPos.x, drawer.worldY - handPos.y, lz - handPos.z);
+    if (dist <= 0.95) {
+      consider({ kind: 'drawer', id: drawer.id, label: drawer.label, dist, x: lx, y: drawer.worldY, z: lz }, dist * 0.65);
+      continue;
+    }
+    const hitT = intersectRaySphere(handPos.x, handPos.y, handPos.z, dx, dy, dz, lx, drawer.worldY, lz, 0.34);
+    if (hitT !== null && hitT <= 2.9) {
+      consider({ kind: 'drawer', id: drawer.id, label: drawer.label, dist: hitT, x: lx, y: drawer.worldY, z: lz }, hitT * 1.05);
+    }
+  }
+
+  // 5) Wall Switches & Story Logs
+  for (const sw of state.switches) {
+    const dist = Math.hypot(sw.x - handPos.x, sw.y - handPos.y, sw.z - handPos.z);
+    if (dist <= 1.0) {
+      consider({ kind: 'switch', id: sw.id, label: sw.name, dist, x: sw.x, y: sw.y, z: sw.z }, dist * 0.6);
+      continue;
+    }
+    const hitT = intersectRaySphere(handPos.x, handPos.y, handPos.z, dx, dy, dz, sw.x, sw.y, sw.z, 0.35);
+    if (hitT !== null && hitT <= 2.8) {
+      consider({ kind: 'switch', id: sw.id, label: sw.name, dist: hitT, x: sw.x, y: sw.y, z: sw.z }, hitT * 1.05);
+    }
+  }
+
+  return best;
 }
 
 export function findLookTarget(state: SimulationState): InteractTarget | null {
@@ -1525,6 +1651,72 @@ function alertChasersToNoise(
   }
 }
 
+function collectLootItemForPlayer(
+  state: SimulationState,
+  p: PlayerState,
+  item: LootItem,
+  events: SimEvent[],
+): void {
+  if (item.collected) return;
+  item.collected = true;
+  const pos = getLootWorldPos(item, state.drawers);
+  if (item.type === 'gun' || item.type === 'shotgun' || item.type === 'carbine' || item.type === 'railgun') {
+    const wKind: WeaponKind = item.type === 'gun' ? 'sidearm' : item.type;
+    const wDef = WEAPON_DEFS[wKind];
+    if (!p.weaponsUnlocked.includes(wKind)) {
+      p.weaponsUnlocked.push(wKind);
+    }
+    p.hasGun = true;
+    p.activeWeapon = wKind;
+    p.activeSlot = wDef.slot;
+    p.maxAmmo = 36;
+    p.ammo = Math.min(p.maxAmmo, p.ammo + wDef.ammoPerPickup);
+    p.statusBanner = `${wDef.name} [${wDef.slot}] equipped!`;
+    p.statusBannerTimer = 3.5;
+    state.statusBanner = `${p.name} equipped the ${wDef.name}!`;
+    state.statusBannerTimer = 3.8;
+    events.push({ type: 'pickup_gun', x: pos.x, y: pos.y, z: pos.z, weaponKind: wKind });
+  } else if (item.type === 'battery') {
+    if (p.battery <= 40) {
+      p.battery = Math.min(100, p.battery + BATTERY_RESTORE_AMOUNT);
+      p.flashlightOn = true;
+      p.statusBanner = `Battery installed (${Math.round(p.battery)}%)`;
+    } else {
+      p.batteries += 1;
+      p.statusBanner = `+1 Spare Battery (${p.batteries} held · [R] to load)`;
+    }
+    p.statusBannerTimer = 3.0;
+    state.statusBanner = `${p.name} collected a Flashlight Battery!`;
+    state.statusBannerTimer = 3.0;
+    events.push({ type: 'pickup_battery', x: pos.x, y: pos.y, z: pos.z, amount: 1 });
+  } else if (item.type === 'medkit') {
+    if (p.hp < 55) {
+      p.hp = Math.min(p.maxHp, p.hp + 60);
+      p.stamina = 100;
+      p.medkitShieldTimer = 10.0;
+      p.statusBanner = `Emergency Medkit applied! (${Math.round(p.hp)} HP · 10s Trauma Shield)`;
+      p.statusBannerTimer = 3.2;
+      state.statusBanner = `${p.name} used an Emergency Bio-Medkit!`;
+      state.statusBannerTimer = 3.0;
+      events.push({ type: 'use_medkit', x: pos.x, y: pos.y, z: pos.z, amount: 60 });
+    } else {
+      p.medkits += 1;
+      p.statusBanner = `+1 Bio-Medkit (${p.medkits} held · [T] to Heal & Trauma Shield)`;
+      p.statusBannerTimer = 3.2;
+      state.statusBanner = `${p.name} collected a Bio-Medkit!`;
+      state.statusBannerTimer = 3.0;
+      events.push({ type: 'pickup_medkit', x: pos.x, y: pos.y, z: pos.z, amount: 1 });
+    }
+  } else if (item.type === 'ammo') {
+    p.ammo = Math.min(p.maxAmmo, p.ammo + 8);
+    p.statusBanner = '+8 Energy Rounds';
+    p.statusBannerTimer = 2.5;
+    state.statusBanner = `${p.name} picked up +8 Energy Rounds.`;
+    state.statusBannerTimer = 2.8;
+    events.push({ type: 'pickup_ammo', x: pos.x, y: pos.y, z: pos.z, amount: 8 });
+  }
+}
+
 function grabOrThrowPropForPlayer(
   state: SimulationState,
   p: PlayerState,
@@ -1532,31 +1724,50 @@ function grabOrThrowPropForPlayer(
   isThrow: boolean,
   hand: 'left' | 'right',
   events: SimEvent[],
+  handDir?: { x: number; y: number; z: number } | null,
+  handVel?: { x: number; y: number; z: number } | null,
 ): boolean {
-  if (p.grabbedPropId) {
-    const held = state.movableProps.find((m) => m.id === p.grabbedPropId);
-    p.grabbedPropId = null;
+  const heldPropId = hand === 'left' ? p.leftGrabbedPropId : p.grabbedPropId;
+  if (heldPropId) {
+    const held = state.movableProps.find((m) => m.id === heldPropId);
+    if (hand === 'left') p.leftGrabbedPropId = null;
+    else p.grabbedPropId = null;
     if (held) {
       held.heldByPlayerId = null;
-      const dir = getForwardVector(p.yaw, p.pitch);
-      p.handReachTimer = 0.28;
+      const dir = handDir
+        ? (() => {
+            const len = Math.hypot(handDir.x, handDir.y, handDir.z) || 1;
+            return { x: handDir.x / len, y: handDir.y / len, z: handDir.z / len };
+          })()
+        : getForwardVector(p.yaw, p.pitch);
+      if (hand === 'left') p.leftHandReachTimer = 0.28;
+      else p.handReachTimer = 0.28;
       p.activeHand = hand;
       p.handReachX = held.x;
       p.handReachY = held.y + held.height * 0.5;
       p.handReachZ = held.z;
-      if (isThrow) {
-        const throwSpeed = hand === 'right' ? 19.5 : 16.5;
-        held.vx = dir.x * throwSpeed;
-        held.vy = Math.max(2.6, dir.y * throwSpeed + 3.2);
-        held.vz = dir.z * throwSpeed;
+
+      const swingSpeed = handVel ? Math.hypot(handVel.x, handVel.y, handVel.z) : 0;
+      if (isThrow || swingSpeed > 1.25) {
+        if (handVel && swingSpeed > 1.25) {
+          const boost = Math.min(18, swingSpeed * 4.8);
+          held.vx = (handVel.x / swingSpeed) * boost + dir.x * 5.5;
+          held.vy = Math.max(2.2, (handVel.y / swingSpeed) * boost + dir.y * 4.5 + 2.4);
+          held.vz = (handVel.z / swingSpeed) * boost + dir.z * 5.5;
+        } else {
+          const throwSpeed = hand === 'right' ? 19.5 : 17.5;
+          held.vx = dir.x * throwSpeed;
+          held.vy = Math.max(2.6, dir.y * throwSpeed + 3.2);
+          held.vz = dir.z * throwSpeed;
+        }
         p.statusBanner = `Threw ${held.label}!`;
         p.statusBannerTimer = 2.0;
         events.push({ type: 'prop_throw', x: held.x, y: held.y, z: held.z });
         alertChasersToNoise(state, held.x, held.z, 13.5, 4.2);
       } else {
-        held.vx = dir.x * 2.4;
-        held.vy = 0.8;
-        held.vz = dir.z * 2.4;
+        held.vx = dir.x * 1.8;
+        held.vy = 0.55;
+        held.vz = dir.z * 1.8;
         p.statusBanner = `Dropped ${held.label}`;
         p.statusBannerTimer = 1.8;
         events.push({ type: 'hand_reach', x: held.x, y: held.y, z: held.z });
@@ -1570,18 +1781,121 @@ function grabOrThrowPropForPlayer(
     prop.vx = 0;
     prop.vy = 0;
     prop.vz = 0;
-    p.grabbedPropId = prop.id;
-    p.handReachTimer = 0.34;
+    if (hand === 'left') {
+      p.leftGrabbedPropId = prop.id;
+      p.leftHandReachTimer = 0.34;
+    } else {
+      p.grabbedPropId = prop.id;
+      p.handReachTimer = 0.34;
+    }
     p.activeHand = hand;
     p.handReachX = prop.x;
     p.handReachY = prop.y + prop.height * 0.5;
     p.handReachZ = prop.z;
-    p.statusBanner = `Holding ${prop.label} · Click to Throw · [E] to Drop on Weight Pad`;
-    p.statusBannerTimer = 3.2;
+    p.statusBanner = `${hand === 'left' ? 'Left' : 'Right'} Hand holding ${prop.label}`;
+    p.statusBannerTimer = 3.0;
     events.push({ type: 'prop_grab', x: prop.x, y: prop.y + 0.5, z: prop.z });
     return true;
   }
 
+  return false;
+}
+
+function handleVrHandAction(
+  state: SimulationState,
+  p: PlayerState,
+  hand: 'left' | 'right',
+  handPos: { x: number; y: number; z: number } | null | undefined,
+  handDir: { x: number; y: number; z: number } | null | undefined,
+  handVel: { x: number; y: number; z: number } | null | undefined,
+  events: SimEvent[],
+): boolean {
+  const heldId = hand === 'left' ? p.leftGrabbedPropId : p.grabbedPropId;
+  if (heldId) {
+    return grabOrThrowPropForPlayer(state, p, null, true, hand, events, handDir, handVel);
+  }
+
+  if (handPos && handDir) {
+    const pick = findHandPickTarget(state, p, handPos, handDir);
+    if (pick) {
+      if (pick.kind === 'prop') {
+        const prop = state.movableProps.find((m) => m.id === pick.id) ?? null;
+        if (prop) return grabOrThrowPropForPlayer(state, p, prop, false, hand, events);
+      } else if (pick.kind === 'loot') {
+        const item = state.loot.find((l) => l.id === pick.id);
+        if (item && !item.collected) {
+          collectLootItemForPlayer(state, p, item, events);
+          if (hand === 'left') p.leftHandReachTimer = 0.28;
+          else p.handReachTimer = 0.28;
+          return true;
+        }
+      } else if (pick.kind === 'climb_fuse') {
+        const rig = state.climbRigs.find((r) => r.id === pick.id);
+        if (rig && !rig.fuseCollected) {
+          rig.fuseCollected = true;
+          p.fuses += 1;
+          p.statusBanner = `Grabbed ${rig.fuseLabel}!`;
+          p.statusBannerTimer = 3.6;
+          events.push({ type: 'pickup_fuse', x: rig.topX, y: rig.topY + 1.0, z: rig.topZ });
+          if (hand === 'left') p.leftHandReachTimer = 0.28;
+          else p.handReachTimer = 0.28;
+          return true;
+        }
+      } else if (pick.kind === 'drawer') {
+        const drawer = state.drawers.find((d) => d.id === pick.id);
+        if (drawer) {
+          drawer.isOpen = !drawer.isOpen;
+          if (drawer.isOpen && !drawer.hasBeenOpened) {
+            drawer.hasBeenOpened = true;
+            state.drawersOpenedCount += 1;
+          }
+          events.push({
+            type: drawer.isOpen ? 'drawer_open' : 'drawer_close',
+            x: drawer.worldX,
+            y: drawer.worldY,
+            z: drawer.worldZ,
+          });
+          if (hand === 'left') p.leftHandReachTimer = 0.25;
+          else p.handReachTimer = 0.25;
+          return true;
+        }
+      } else if (pick.kind === 'switch') {
+        const sw = state.switches.find((s) => s.id === pick.id);
+        if (sw) {
+          sw.isOn = !sw.isOn;
+          p.statusBanner = `${sw.name}: ${sw.isOn ? 'ROUTED ON' : 'TRIPPED OFF'}`;
+          p.statusBannerTimer = 2.4;
+          events.push({ type: 'switch_flip', x: sw.x, y: sw.y, z: sw.z, amount: sw.isOn ? 1 : 0 });
+          if (hand === 'left') p.leftHandReachTimer = 0.24;
+          else p.handReachTimer = 0.24;
+          return true;
+        }
+      }
+    }
+  }
+
+  // Fallback to center look target for props or loot when hand is near camera center
+  if (p.hoverTarget?.kind === 'prop') {
+    const prop = state.movableProps.find((m) => m.id === p.hoverTarget?.id) ?? null;
+    if (prop) return grabOrThrowPropForPlayer(state, p, prop, false, hand, events);
+  } else if (p.hoverTarget?.kind === 'loot') {
+    const item = state.loot.find((l) => l.id === p.hoverTarget?.id);
+    if (item && !item.collected) {
+      collectLootItemForPlayer(state, p, item, events);
+      if (hand === 'left') p.leftHandReachTimer = 0.26;
+      else p.handReachTimer = 0.26;
+      return true;
+    }
+  }
+
+  const dir = getForwardVector(p.yaw, p.pitch);
+  if (hand === 'left') p.leftHandReachTimer = 0.25;
+  else p.handReachTimer = 0.25;
+  p.activeHand = hand;
+  p.handReachX = p.x + dir.x * 2.2;
+  p.handReachY = Math.max(0.4, p.y + dir.y * 2.2);
+  p.handReachZ = p.z + dir.z * 2.2;
+  events.push({ type: 'hand_reach', x: p.x, y: p.y, z: p.z });
   return false;
 }
 
@@ -1639,6 +1953,7 @@ export function stepSimulationMulti(
     p.invulnTimer = Math.max(0, p.invulnTimer - dt);
     p.medkitShieldTimer = Math.max(0, p.medkitShieldTimer - dt);
     p.handReachTimer = Math.max(0, p.handReachTimer - dt);
+    p.leftHandReachTimer = Math.max(0, p.leftHandReachTimer - dt);
     p.keySenseCooldown = Math.max(0, p.keySenseCooldown - dt);
     p.keySenseActiveTimer = Math.max(0, p.keySenseActiveTimer - dt);
     p.keyLungeTimer = Math.max(0, p.keyLungeTimer - dt);
@@ -2146,38 +2461,43 @@ export function stepSimulationMulti(
 
     p.hoverTarget = findLookTargetForPlayer(state, p);
 
-    // Bare Hands action button (Left Click in Slot 1 OR explicit grabPressed / redHandPressed)
+    // VR & Bare Hands Dual-Hand Actions (Left Hand + Right Hand independent pick, carry, drop & throw)
+    if (inp.leftGrabPressed && !p.hidingSpotId && !p.climbingRigId) {
+      handleVrHandAction(state, p, 'left', inp.leftHandPos, inp.leftHandDir, inp.leftHandVel, events);
+    }
     if ((inp.grabPressed || inp.redHandPressed) && !p.hidingSpotId && !p.climbingRigId) {
-      const hand: 'left' | 'right' = inp.redHandPressed ? 'right' : 'right';
-      if (p.grabbedPropId) {
-        grabOrThrowPropForPlayer(state, p, null, true, hand, events);
-      } else if (p.hoverTarget?.kind === 'prop') {
-        const prop = state.movableProps.find((m) => m.id === p.hoverTarget?.id) ?? null;
-        if (prop) {
-          grabOrThrowPropForPlayer(state, p, prop, false, hand, events);
-        }
-      } else {
-        // Reach forward physically with bare hand
-        const dir = getForwardVector(p.yaw, p.pitch);
-        p.handReachTimer = 0.25;
-        p.activeHand = hand;
-        p.handReachX = p.x + dir.x * 2.4;
-        p.handReachY = Math.max(0.4, p.y + dir.y * 2.4);
-        p.handReachZ = p.z + dir.z * 2.4;
-        events.push({ type: 'hand_reach', x: p.x, y: p.y, z: p.z });
-      }
+      const targetHand: 'left' | 'right' = inp.redHandPressed && !p.grabbedPropId && p.leftGrabbedPropId ? 'left' : 'right';
+      handleVrHandAction(
+        state,
+        p,
+        targetHand,
+        targetHand === 'left' ? inp.leftHandPos : inp.rightHandPos,
+        targetHand === 'left' ? inp.leftHandDir : inp.rightHandDir,
+        targetHand === 'left' ? inp.leftHandVel : inp.rightHandVel,
+        events,
+      );
+    }
+    if (inp.leftGrabReleased && p.leftGrabbedPropId && !p.hidingSpotId && !p.climbingRigId) {
+      const spd = inp.leftHandVel ? Math.hypot(inp.leftHandVel.x, inp.leftHandVel.y, inp.leftHandVel.z) : 0;
+      grabOrThrowPropForPlayer(state, p, null, spd > 1.25, 'left', events, inp.leftHandDir, inp.leftHandVel);
+    }
+    if (inp.rightGrabReleased && p.grabbedPropId && !p.hidingSpotId && !p.climbingRigId) {
+      const spd = inp.rightHandVel ? Math.hypot(inp.rightHandVel.x, inp.rightHandVel.y, inp.rightHandVel.z) : 0;
+      grabOrThrowPropForPlayer(state, p, null, spd > 1.25, 'right', events, inp.rightHandDir, inp.rightHandVel);
     }
 
-    if (inp.interactPressed && p.hoverTarget) {
+    if (inp.interactPressed && (p.hoverTarget || p.grabbedPropId || p.leftGrabbedPropId)) {
       const target = p.hoverTarget;
-      if (target.kind === 'prop') {
-        const prop = state.movableProps.find((m) => m.id === target.id) ?? null;
+      if (target?.kind === 'prop' || ((!target || target.kind !== 'door') && (p.grabbedPropId || p.leftGrabbedPropId))) {
+        const prop = target?.kind === 'prop' ? state.movableProps.find((m) => m.id === target.id) ?? null : null;
         if (p.grabbedPropId) {
           grabOrThrowPropForPlayer(state, p, null, false, 'right', events);
+        } else if (p.leftGrabbedPropId && !prop) {
+          grabOrThrowPropForPlayer(state, p, null, false, 'left', events);
         } else if (prop) {
-          grabOrThrowPropForPlayer(state, p, prop, false, 'right', events);
+          grabOrThrowPropForPlayer(state, p, prop, false, p.grabbedPropId ? 'left' : 'right', events);
         }
-      } else if (target.kind === 'revive') {
+      } else if (target && target.kind === 'revive') {
         const mate = state.players.find((pl) => String(pl.id) === target.id);
         if (mate && !mate.alive) {
           mate.alive = true;
@@ -2190,7 +2510,7 @@ export function stepSimulationMulti(
           state.statusBannerTimer = 3.2;
           events.push({ type: 'charge_flashlight', x: mate.x, y: 1.1, z: mate.z, amount: 50 });
         }
-      } else if (target.kind === 'hide') {
+      } else if (target && target.kind === 'hide') {
         const spot = state.hidingSpots.find((h) => h.id === target.id);
         if (spot) {
           if (p.hidingSpotId === spot.id) {
@@ -2217,7 +2537,7 @@ export function stepSimulationMulti(
             events.push({ type: 'hide_enter', x: spot.x, y: 1.2, z: spot.z });
           }
         }
-      } else if (target.kind === 'climb') {
+      } else if (target && target.kind === 'climb') {
         const rig = state.climbRigs.find((r) => r.id === target.id);
         if (rig) {
           if (p.climbingRigId === rig.id) {
@@ -2239,7 +2559,7 @@ export function stepSimulationMulti(
             events.push({ type: 'climb_start', x: rig.x, y: 1.4, z: rig.z });
           }
         }
-      } else if (target.kind === 'climb_fuse') {
+      } else if (target && target.kind === 'climb_fuse') {
         const rig = state.climbRigs.find((r) => r.id === target.id);
         if (rig && !rig.fuseCollected) {
           rig.fuseCollected = true;
@@ -2251,7 +2571,7 @@ export function stepSimulationMulti(
           updateGuideGuidance(state);
           events.push({ type: 'pickup_fuse', x: rig.topX, y: rig.topY + 1.0, z: rig.topZ });
         }
-      } else if (target.kind === 'door') {
+      } else if (target && target.kind === 'door') {
         const door = state.doors.find((d) => d.id === target.id);
         if (door && door.locked) {
           if (p.fuses > 0) {
@@ -2272,7 +2592,7 @@ export function stepSimulationMulti(
             events.push({ type: 'locked_hint' });
           }
         }
-      } else if (target.kind === 'story_log') {
+      } else if (target && target.kind === 'story_log') {
         const log = state.storyLogs.find((l) => l.id === target.id);
         if (log) {
           log.played = true;
@@ -2294,7 +2614,7 @@ export function stepSimulationMulti(
             true,
           );
         }
-      } else if (target.kind === 'guide') {
+      } else if (target && target.kind === 'guide') {
         updateGuideGuidance(state);
         p.statusBanner = `Guide Beacon locked -> ${state.guide.waypointLabel}`;
         p.statusBannerTimer = 3.8;
@@ -2323,7 +2643,7 @@ export function stepSimulationMulti(
           true,
         );
         events.push({ type: 'guide_talk', x: state.guide.x, y: 1.6, z: state.guide.z });
-      } else if (target.kind === 'task') {
+      } else if (target && target.kind === 'task') {
         const task = state.tasks.find((t) => t.id === target.id);
         if (task && !task.completed) {
           state.activeTaskId = task.id;
@@ -2332,7 +2652,7 @@ export function stepSimulationMulti(
           p.statusBanner = `${task.roomName} task already complete!`;
           p.statusBannerTimer = 2.4;
         }
-      } else if (target.kind === 'charger') {
+      } else if (target && target.kind === 'charger') {
         p.battery = 100;
         p.flashlightOn = true;
         state.powerSupply = 100;
@@ -2341,7 +2661,7 @@ export function stepSimulationMulti(
         state.statusBanner = `${p.name} charged their Flashlight at the Power Room Dock!`;
         state.statusBannerTimer = 3.4;
         events.push({ type: 'charge_flashlight', x: state.charger.x, y: 1.2, z: state.charger.z });
-      } else if (target.kind === 'switch') {
+      } else if (target && target.kind === 'switch') {
         const sw = state.switches.find((s) => s.id === target.id);
         if (sw) {
           sw.isOn = !sw.isOn;
@@ -2350,7 +2670,7 @@ export function stepSimulationMulti(
           events.push({ type: 'switch_flip', x: sw.x, y: sw.y, z: sw.z, amount: sw.isOn ? 1 : 0 });
           alertChasersToNoise(state, sw.x, sw.z, 12.0, 3.6);
         }
-      } else if (target.kind === 'drawer') {
+      } else if (target && target.kind === 'drawer') {
         const drawer = state.drawers.find((d) => d.id === target.id);
         if (drawer) {
           drawer.isOpen = !drawer.isOpen;
@@ -2365,68 +2685,12 @@ export function stepSimulationMulti(
             z: drawer.worldZ,
           });
         }
-      } else if (target.kind === 'loot') {
+      } else if (target && target.kind === 'loot') {
         const item = state.loot.find((l) => l.id === target.id);
         if (item && !item.collected) {
-          item.collected = true;
-          const pos = getLootWorldPos(item, state.drawers);
-          if (item.type === 'gun' || item.type === 'shotgun' || item.type === 'carbine' || item.type === 'railgun') {
-            const wKind: WeaponKind = item.type === 'gun' ? 'sidearm' : item.type;
-            const wDef = WEAPON_DEFS[wKind];
-            if (!p.weaponsUnlocked.includes(wKind)) {
-              p.weaponsUnlocked.push(wKind);
-            }
-            p.hasGun = true;
-            p.activeWeapon = wKind;
-            p.activeSlot = wDef.slot;
-            p.maxAmmo = 36;
-            p.ammo = Math.min(p.maxAmmo, p.ammo + wDef.ammoPerPickup);
-            p.statusBanner = `${wDef.name} [${wDef.slot}] equipped!`;
-            p.statusBannerTimer = 3.5;
-            state.statusBanner = `${p.name} equipped the ${wDef.name}!`;
-            state.statusBannerTimer = 3.8;
-            events.push({ type: 'pickup_gun', x: pos.x, y: pos.y, z: pos.z, weaponKind: wKind });
-          } else if (item.type === 'battery') {
-            if (p.battery <= 40) {
-              p.battery = Math.min(100, p.battery + BATTERY_RESTORE_AMOUNT);
-              p.flashlightOn = true;
-              p.statusBanner = `Battery installed (${Math.round(p.battery)}%)`;
-            } else {
-              p.batteries += 1;
-              p.statusBanner = `+1 Spare Battery (${p.batteries} held · [R] to load)`;
-            }
-            p.statusBannerTimer = 3.0;
-            state.statusBanner = `${p.name} collected a Flashlight Battery!`;
-            state.statusBannerTimer = 3.0;
-            events.push({ type: 'pickup_battery', x: pos.x, y: pos.y, z: pos.z, amount: 1 });
-          } else if (item.type === 'medkit') {
-            if (p.hp < 55) {
-              p.hp = Math.min(p.maxHp, p.hp + 60);
-              p.stamina = 100;
-              p.medkitShieldTimer = 10.0;
-              p.statusBanner = `Emergency Medkit applied! (${Math.round(p.hp)} HP · 10s Trauma Shield)`;
-              p.statusBannerTimer = 3.2;
-              state.statusBanner = `${p.name} used an Emergency Bio-Medkit!`;
-              state.statusBannerTimer = 3.0;
-              events.push({ type: 'use_medkit', x: pos.x, y: pos.y, z: pos.z, amount: 60 });
-            } else {
-              p.medkits += 1;
-              p.statusBanner = `+1 Bio-Medkit (${p.medkits} held · [T] to Heal & Trauma Shield)`;
-              p.statusBannerTimer = 3.2;
-              state.statusBanner = `${p.name} collected a Bio-Medkit!`;
-              state.statusBannerTimer = 3.0;
-              events.push({ type: 'pickup_medkit', x: pos.x, y: pos.y, z: pos.z, amount: 1 });
-            }
-          } else if (item.type === 'ammo') {
-            p.ammo = Math.min(p.maxAmmo, p.ammo + 8);
-            p.statusBanner = '+8 Energy Rounds';
-            p.statusBannerTimer = 2.5;
-            state.statusBanner = `${p.name} picked up +8 Energy Rounds.`;
-            state.statusBannerTimer = 2.8;
-            events.push({ type: 'pickup_ammo', x: pos.x, y: pos.y, z: pos.z, amount: 8 });
-          }
+          collectLootItemForPlayer(state, p, item, events);
         }
-      } else if (target.kind === 'exit') {
+      } else if (target && target.kind === 'exit') {
         if (state.tasksCompleted >= state.totalTasks && state.chapter === 6) {
           if (!state.exitDoor.unlocked) {
             state.exitDoor.unlocked = true;
@@ -2555,21 +2819,49 @@ export function stepSimulationMulti(
     }
   }
 
-  // 3b. Movable Props Physics (Carry in front of holder, Throw arc + Gravity, Stun Keys on impact, & Weight Plates)
+  // 3b. Movable Props Physics (Carry in Left or Right Hand, Throw arc + Gravity, Stun Keys on impact, & Weight Plates)
   for (const mp of state.movableProps) {
     if (mp.heldByPlayerId !== null) {
-      const holder = state.players.find((pl) => pl.id === mp.heldByPlayerId && pl.alive && !pl.hidingSpotId);
+      const holderIdx = state.players.findIndex((pl) => pl.id === mp.heldByPlayerId && pl.alive && !pl.hidingSpotId);
+      const holder = holderIdx >= 0 ? state.players[holderIdx] : null;
       if (!holder) {
         mp.heldByPlayerId = null;
       } else {
-        const dir = getForwardVector(holder.yaw, holder.pitch * 0.45);
-        const holdDist = 1.85;
-        const targetX = holder.x + dir.x * holdDist;
-        const targetZ = holder.z + dir.z * holdDist;
+        const holderInp = inputs[holderIdx];
+        const isLeft = holder.leftGrabbedPropId === mp.id;
+        const handPos = isLeft ? holderInp?.leftHandPos : holderInp?.rightHandPos;
+        const handDir = isLeft ? holderInp?.leftHandDir : holderInp?.rightHandDir;
+
+        let targetX: number;
+        let targetY: number;
+        let targetZ: number;
+        if (handPos) {
+          const hd = handDir
+            ? (() => {
+                const len = Math.hypot(handDir.x, handDir.y, handDir.z) || 1;
+                return { x: handDir.x / len, y: handDir.y / len, z: handDir.z / len };
+              })()
+            : getForwardVector(holder.yaw, holder.pitch * 0.45);
+          const palmOffset = mp.radius * 0.72 + 0.16;
+          targetX = handPos.x + hd.x * palmOffset;
+          targetY = Math.max(0.14, handPos.y + hd.y * palmOffset - mp.height * 0.42);
+          targetZ = handPos.z + hd.z * palmOffset;
+        } else {
+          const dir = getForwardVector(holder.yaw, holder.pitch * 0.45);
+          const sideSign = isLeft ? -1 : 1;
+          const rightX = Math.cos(holder.yaw);
+          const rightZ = -Math.sin(holder.yaw);
+          const holdDist = isLeft ? 1.55 : 1.85;
+          const sideOff = isLeft ? 0.34 * sideSign : holder.leftGrabbedPropId ? 0.34 * sideSign : 0;
+          targetX = holder.x + dir.x * holdDist + rightX * sideOff;
+          targetZ = holder.z + dir.z * holdDist + rightZ * sideOff;
+          targetY = Math.max(0.25, holder.y - 0.55 + dir.y * 0.8);
+        }
+
         const clamped = resolveCircleCollisions(
           targetX,
           targetZ,
-          mp.radius * 0.85,
+          mp.radius * 0.82,
           state.boxes,
           state.cylinders,
           doorPassable,
@@ -2580,7 +2872,7 @@ export function stepSimulationMulti(
         );
         mp.x = clamped.x;
         mp.z = clamped.z;
-        mp.y = Math.max(0.25, holder.y - 0.55 + dir.y * 0.8);
+        mp.y = targetY;
         mp.rotationY = holder.yaw;
         mp.vx = 0;
         mp.vy = 0;
@@ -2825,6 +3117,7 @@ export function stepSimulationMulti(
           targetPlayer.flashlightOn = false;
           targetPlayer.hoverTarget = null;
           targetPlayer.grabbedPropId = null;
+          targetPlayer.leftGrabbedPropId = null;
           targetPlayer.invulnTimer = 1.4;
           targetPlayer.trauma = 1.0;
           state.trauma = 1.0;
@@ -3112,6 +3405,9 @@ export function buildHudSnapshot(state: SimulationState): HudSnapshot {
     const heldProp = p.grabbedPropId
       ? state.movableProps.find((m) => m.id === p.grabbedPropId) ?? null
       : null;
+    const leftHeldProp = p.leftGrabbedPropId
+      ? state.movableProps.find((m) => m.id === p.leftGrabbedPropId) ?? null
+      : null;
     return {
       id: p.id,
       name: p.name,
@@ -3139,6 +3435,7 @@ export function buildHudSnapshot(state: SimulationState): HudSnapshot {
       medkitShieldSeconds: Math.ceil(p.medkitShieldTimer),
       hasHands: p.hasHands,
       grabbedPropLabel: heldProp?.label ?? null,
+      leftGrabbedPropLabel: leftHeldProp?.label ?? null,
       hasGun: p.hasGun,
       weaponsUnlocked: [...p.weaponsUnlocked],
       activeWeapon: p.activeWeapon,
@@ -3253,6 +3550,9 @@ export function buildHudSnapshot(state: SimulationState): HudSnapshot {
     fuses: p1.fuses,
     hasHands: p1.hasHands,
     grabbedPropLabel: p1.grabbedPropLabel,
+    leftGrabbedPropLabel: p1.leftGrabbedPropLabel,
+    leftHandHoverLabel: null,
+    rightHandHoverLabel: null,
     powerSupply: Math.round(state.powerSupply),
     battery: p1.battery,
     batteries: p1.batteries,

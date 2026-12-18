@@ -400,7 +400,16 @@ export interface SimInput {
   interactPressed: boolean;
   shootPressed: boolean;
   grabPressed?: boolean;
+  leftGrabPressed?: boolean;
+  leftGrabReleased?: boolean;
+  rightGrabReleased?: boolean;
   redHandPressed?: boolean;
+  leftHandPos?: { x: number; y: number; z: number } | null;
+  rightHandPos?: { x: number; y: number; z: number } | null;
+  leftHandDir?: { x: number; y: number; z: number } | null;
+  rightHandDir?: { x: number; y: number; z: number } | null;
+  leftHandVel?: { x: number; y: number; z: number } | null;
+  rightHandVel?: { x: number; y: number; z: number } | null;
   reloadBatteryPressed?: boolean;
   useMedkitPressed?: boolean;
   toggleLightsPressed: boolean;
@@ -515,7 +524,9 @@ export interface PlayerState {
   bobDistance: number;
   hasHands: boolean;
   grabbedPropId: string | null;
+  leftGrabbedPropId: string | null;
   handReachTimer: number;
+  leftHandReachTimer: number;
   activeHand: 'left' | 'right';
   handReachX: number;
   handReachY: number;
@@ -634,6 +645,7 @@ export interface PlayerHudSnapshot {
   medkitShieldSeconds: number;
   hasHands: boolean;
   grabbedPropLabel: string | null;
+  leftGrabbedPropLabel: string | null;
   hasGun: boolean;
   weaponsUnlocked: WeaponKind[];
   activeWeapon: WeaponKind;
@@ -704,6 +716,9 @@ export interface HudSnapshot {
   fuses: number;
   hasHands: boolean;
   grabbedPropLabel: string | null;
+  leftGrabbedPropLabel: string | null;
+  leftHandHoverLabel: string | null;
+  rightHandHoverLabel: string | null;
   powerSupply: number;
   battery: number;
   batteries: number;

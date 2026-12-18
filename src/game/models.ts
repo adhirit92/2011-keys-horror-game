@@ -2873,6 +2873,7 @@ export interface RealHandsRig {
   rightHandGroup: THREE.Group;
   leftFingers: THREE.Group[];
   rightFingers: THREE.Group[];
+  leftThumb: THREE.Group;
   rightThumb: THREE.Group;
 }
 
@@ -3038,8 +3039,8 @@ export function buildRealHandsViewModel(): RealHandsRig {
     return { armGroup, handGroup, fingers, thumbPivot };
   };
 
-  // Left hand curls firmly around the tactical flashlight handle
-  const left = makeArmAndHand(false, 1.02);
+  // Left hand sits ready to grab crates/items (flashlight mounts cleanly to left wrist/forearm cuff)
+  const left = makeArmAndHand(false, 0.36);
   left.armGroup.position.set(-0.235, -0.21, -0.34);
   left.armGroup.rotation.set(0.16, -0.18, 0.36);
   group.add(left.armGroup);
@@ -3058,6 +3059,7 @@ export function buildRealHandsViewModel(): RealHandsRig {
     rightHandGroup: right.handGroup,
     leftFingers: left.fingers,
     rightFingers: right.fingers,
+    leftThumb: left.thumbPivot,
     rightThumb: right.thumbPivot,
   };
 }

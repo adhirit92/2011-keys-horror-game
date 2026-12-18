@@ -875,5 +875,109 @@ test('Medkit pickup stores kit, [T] activates Trauma Shield & heals, and shielde
   assert.ok(p.medkitShieldTimer > 9.5);
 });
 
+test('Dual VR hands can independently pick up and carry two props simultaneously, pick up loot by hand, and throw using hand velocity', () => {
+  const sim = createInitialSimulation('playing', 1, 1);
+  const p = sim.players[0];
+  p.x = 0;
+  p.y = PLAYER_EYE_HEIGHT;
+  p.z = 0;
+  p.yaw = 0;
+  p.pitch = 0;
 
+  assert.ok(sim.movableProps.length >= 2, 'Expected at least 2 movable props in ship');
+  const propA = sim.movableProps[0];
+  const propB = sim.movableProps[1];
+  propA.x = -0.8;
+  propA.y = 0;
+  propA.z = -1.6;
+  propB.x = 0.8;
+  propB.y = 0;
+  propB.z = -1.6;
 
+  // Left hand picks propA while positioned directly toward propA
+  const grabLeft = stepSimulation(
+    sim,
+    neutralInput({
+      leftGrabPressed: true,
+      leftHandPos: { x: -0.45, y: 1.25, z: -0.6 },
+      leftHandDir: { x: -0.32, y: -0.7, z: -0.85 },
+    }),
+    0.016,
+  );
+  assert.ok(grabLeft.some((e) => e.type === 'prop_grab'));
+  assert.equal(p.leftGrabbedPropId, propA.id);
+  assert.equal(p.grabbedPropId, null);
+
+  // Right hand simultaneously picks propB without dropping propA
+  const grabRight = stepSimulation(
+    sim,
+    neutralInput({
+      grabPressed: true,
+      leftHandPos: { x: -0.45, y: 1.25, z: -0.6 },
+      rightHandPos: { x: 0.45, y: 1.25, z: -0.6 },
+      rightHandDir: { x: 0.32, y: -0.7, z: -0.85 },
+    }),
+    0.016,
+  );
+  assert.ok(grabRight.some((e) => e.type === 'prop_grab'));
+  assert.equal(p.leftGrabbedPropId, propA.id, 'Left hand still holds propA');
+  assert.equal(p.grabbedPropId, propB.id, 'Right hand holds propB at the same time');
+
+  const hudBoth = buildHudSnapshot(sim);
+  assert.equal(hudBoth.leftGrabbedPropLabel, propA.label);
+  assert.equal(hudBoth.grabbedPropLabel, propB.label);
+
+  // Carried props track their respective Left / Right 3D hand positions (+palmOffset along handDir)
+  stepSimulation(
+    sim,
+    neutralInput({
+      leftHandPos: { x: -0.65, y: 1.55, z: -0.9 },
+      leftHandDir: { x: 0, y: 0, z: -1 },
+      rightHandPos: { x: 0.7, y: 1.6, z: -0.95 },
+      rightHandDir: { x: 0, y: 0, z: -1 },
+    }),
+    0.016,
+  );
+  const expectedPalmA = propA.radius * 0.72 + 0.16;
+  const expectedPalmB = propB.radius * 0.72 + 0.16;
+  assert.ok(
+    Math.hypot(propA.x - -0.65, propA.z - (-0.9 - expectedPalmA)) < 0.08,
+    'propA follows Left Hand 3D pose',
+  );
+  assert.ok(
+    Math.hypot(propB.x - 0.7, propB.z - (-0.95 - expectedPalmB)) < 0.08,
+    'propB follows Right Hand 3D pose',
+  );
+
+  // Releasing Left Hand grip with rapid VR swing velocity throws propA forward
+  const throwLeft = stepSimulation(
+    sim,
+    neutralInput({
+      leftGrabReleased: true,
+      leftHandPos: { x: -0.65, y: 1.55, z: -0.9 },
+      leftHandDir: { x: 0, y: 0.15, z: -1 },
+      leftHandVel: { x: 0, y: 0.8, z: -2.4 },
+    }),
+    0.016,
+  );
+  assert.ok(throwLeft.some((e) => e.type === 'prop_throw'), 'Fast VR release throws propA');
+  assert.equal(p.leftGrabbedPropId, null);
+  assert.ok(propA.vz < -5, 'Thrown prop receives negative Z velocity from forward VR swing');
+  assert.equal(p.grabbedPropId, propB.id, 'Right hand keeps holding propB');
+
+  // Free Left Hand can also pick up loose loot directly by reaching toward it
+  const medkit = sim.loot.find((l) => !l.collected && !l.drawerId && l.type === 'medkit')!;
+  assert.ok(medkit);
+  p.medkits = 0;
+  const pickLoot = stepSimulation(
+    sim,
+    neutralInput({
+      leftGrabPressed: true,
+      leftHandPos: { x: medkit.x - 0.15, y: medkit.y + 0.1, z: medkit.z + 0.35 },
+      leftHandDir: { x: 0.35, y: -0.2, z: -0.9 },
+    }),
+    0.016,
+  );
+  assert.ok(pickLoot.some((e) => e.type === 'pickup_medkit'));
+  assert.equal(p.medkits, 1);
+});

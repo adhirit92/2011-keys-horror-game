@@ -9,11 +9,30 @@ export interface VrControllerSnapshot {
   buttons: readonly VrButtonSnapshot[];
   pos?: { x: number; y: number; z: number };
   quat?: { x: number; y: number; z: number; w: number };
+  handPinch?: number;
+}
+
+export type ActiveVrHandSelection = 'both' | 'left' | 'right';
+
+export interface SingleVrHandPose {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  curl: number;
+  gripValue: number;
+  trackedPos: { x: number; y: number; z: number } | null;
+  trackedQuat: { x: number; y: number; z: number; w: number } | null;
+  pinchStrength: number;
 }
 
 export interface VrHandPoseState {
   freeHandMode: boolean;
-  activeHand: 'both' | 'left' | 'right';
+  activeHand: ActiveVrHandSelection;
+  left: SingleVrHandPose;
+  right: SingleVrHandPose;
   aimX: number;
   aimY: number;
   reachZ: number;
@@ -36,6 +55,12 @@ export interface VrInputResult {
   interactPressed: boolean;
   shootPressed: boolean;
   grabPressed: boolean;
+  leftGrabPressed: boolean;
+  rightGrabPressed: boolean;
+  leftGrabHeld: boolean;
+  rightGrabHeld: boolean;
+  leftGrabReleased: boolean;
+  rightGrabReleased: boolean;
   toggleFlashlightPressed: boolean;
   cycleWeaponDelta: -1 | 0 | 1;
   reloadBatteryPressed: boolean;
@@ -45,24 +70,68 @@ export interface VrInputResult {
   rightGripValue: number;
   handMoveDeltaX: number;
   handMoveDeltaY: number;
+  leftHandMoveDeltaX: number;
+  leftHandMoveDeltaY: number;
+  leftHandMoveDeltaZ: number;
+  rightHandMoveDeltaX: number;
+  rightHandMoveDeltaY: number;
+  rightHandMoveDeltaZ: number;
   nextLeftButtons: boolean[];
   nextRightButtons: boolean[];
+}
+
+function createSingleHand(curl: number): SingleVrHandPose {
+  return {
+    x: 0,
+    y: 0,
+    z: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    curl,
+    gripValue: 0,
+    trackedPos: null,
+    trackedQuat: null,
+    pinchStrength: 0,
+  };
 }
 
 export function createDefaultVrHandState(): VrHandPoseState {
   return {
     freeHandMode: false,
     activeHand: 'both',
+    left: createSingleHand(0.32),
+    right: createSingleHand(0.32),
     aimX: 0,
     aimY: 0,
     reachZ: 0,
-    leftCurl: 0.92,
-    rightCurl: 0.34,
+    leftCurl: 0.32,
+    rightCurl: 0.32,
     leftTrackedPos: null,
     leftTrackedQuat: null,
     rightTrackedPos: null,
     rightTrackedQuat: null,
   };
+}
+
+export function cycleActiveVrHand(current: ActiveVrHandSelection): ActiveVrHandSelection {
+  if (current === 'both') return 'left';
+  if (current === 'left') return 'right';
+  return 'both';
+}
+
+export function computeXrHandPinch(
+  thumbTip: { x: number; y: number; z: number } | null,
+  indexTip: { x: number; y: number; z: number } | null,
+): number {
+  if (!thumbTip || !indexTip) return 0;
+  const dist = Math.hypot(
+    thumbTip.x - indexTip.x,
+    thumbTip.y - indexTip.y,
+    thumbTip.z - indexTip.z,
+  );
+  // Under 2.4cm = full pinch (1.0); over 7.5cm = relaxed (0.0)
+  return clamp((0.075 - dist) / (0.075 - 0.024), 0, 1);
 }
 
 export function applyDeadzone(val: number, deadzone = 0.16): number {
@@ -124,17 +193,25 @@ export function mapXrControllersToInput(params: {
   let turnDelta = 0;
   let pitchDelta = 0;
   let sprintHeld = false;
-  let sneakHeld = false;
+  const sneakHeld = false;
   let sneakTogglePressed = false;
   let interactPressed = false;
   let shootPressed = false;
   let grabPressed = false;
+  let leftGrabPressed = false;
+  let rightGrabPressed = false;
+  let leftGrabHeld = false;
+  let rightGrabHeld = false;
+  let leftGrabReleased = false;
+  let rightGrabReleased = false;
   let toggleFlashlightPressed = false;
   let cycleWeaponDelta: -1 | 0 | 1 = 0;
   let leftGripValue = 0;
   let rightGripValue = 0;
   let handMoveDeltaX = 0;
   let handMoveDeltaY = 0;
+  let rightHandMoveDeltaX = 0;
+  let rightHandMoveDeltaY = 0;
 
   const nextLeftButtons: boolean[] = [];
   const nextRightButtons: boolean[] = [];
@@ -157,17 +234,27 @@ export function mapXrControllersToInput(params: {
     // Left Y (5) -> Toggle Flashlight ("y for fash")
     if (lEdge(5)) toggleFlashlightPressed = true;
 
-    // Left Trigger (0) / Left Grip (1) -> Curl left hand & Grab/Throw
+    // Left Trigger (0) / Left Grip (1) / XRHand Pinch -> Left Hand Grab/Hold/Throw
     const lTrigVal = left.buttons[0]?.value ?? (lPressed(0) ? 1 : 0);
     const lGripVal = left.buttons[1]?.value ?? (lPressed(1) ? 1 : 0);
-    leftGripValue = clamp(Math.max(lTrigVal, lGripVal), 0, 1);
-    if (lEdge(0) || lEdge(1)) {
+    const lPinch = left.handPinch ?? 0;
+    leftGripValue = clamp(Math.max(lTrigVal, lGripVal, lPinch), 0, 1);
+
+    const prevLHeld = Boolean(prevLeftButtons[0] || prevLeftButtons[1] || prevLeftButtons[6]);
+    const nowPinchL = lPinch >= 0.72;
+    leftGrabHeld = lPressed(0) || lPressed(1) || nowPinchL;
+    if (lEdge(0) || lEdge(1) || (nowPinchL && !prevLHeld)) {
+      leftGrabPressed = true;
       grabPressed = true;
+    } else if (prevLHeld && !leftGrabHeld) {
+      leftGrabReleased = true;
     }
 
     for (let i = 0; i < left.buttons.length; i++) {
       nextLeftButtons.push(Boolean(left.buttons[i]?.pressed));
     }
+    while (nextLeftButtons.length < 7) nextLeftButtons.push(false);
+    nextLeftButtons[6] = nowPinchL;
   }
 
   if (right) {
@@ -176,8 +263,12 @@ export function mapXrControllersToInput(params: {
 
     const rStick = extractStickAxes(right.axes);
     if (freeHandMode) {
-      handMoveDeltaX += rStick.x * frameDt * 0.9;
-      handMoveDeltaY -= rStick.y * frameDt * 0.9;
+      const dx = rStick.x * frameDt * 0.9;
+      const dy = -rStick.y * frameDt * 0.9;
+      handMoveDeltaX += dx;
+      handMoveDeltaY += dy;
+      rightHandMoveDeltaX += dx;
+      rightHandMoveDeltaY += dy;
     } else {
       turnDelta -= rStick.x * 2.35 * frameDt;
       if (allowStickPitch) {
@@ -194,27 +285,36 @@ export function mapXrControllersToInput(params: {
     // Right B (5) -> Cycle weapon / Bare Hands
     if (rEdge(5)) cycleWeaponDelta = 1;
 
-    // Right Trigger (0) -> Shoot / Key Lunge / Grab with Bare Hands
+    // Right Trigger (0) / Grip (1) / XRHand Pinch -> Right Hand Grab/Hold/Throw or Shoot
     const rTrigVal = right.buttons[0]?.value ?? (rPressed(0) ? 1 : 0);
     const rGripVal = right.buttons[1]?.value ?? (rPressed(1) ? 1 : 0);
-    rightGripValue = clamp(Math.max(rTrigVal, rGripVal), 0, 1);
+    const rPinch = right.handPinch ?? 0;
+    rightGripValue = clamp(Math.max(rTrigVal, rGripVal, rPinch), 0, 1);
+
+    const prevRHeld = Boolean(prevRightButtons[1] || (!hasGunEquipped && !isKeyHunter && prevRightButtons[0]) || prevRightButtons[6]);
+    const nowPinchR = rPinch >= 0.72;
+    rightGrabHeld = rPressed(1) || nowPinchR || (!hasGunEquipped && !isKeyHunter && rPressed(0));
 
     if (rEdge(0)) {
       if (isKeyHunter || hasGunEquipped) {
         shootPressed = true;
       } else {
+        rightGrabPressed = true;
         grabPressed = true;
       }
     }
-
-    // Right Grip (1) -> Hand Grab / Throw Prop
-    if (rEdge(1)) {
+    if (rEdge(1) || (nowPinchR && !prevRHeld)) {
+      rightGrabPressed = true;
       grabPressed = true;
+    } else if (prevRHeld && !rightGrabHeld) {
+      rightGrabReleased = true;
     }
 
     for (let i = 0; i < right.buttons.length; i++) {
       nextRightButtons.push(Boolean(right.buttons[i]?.pressed));
     }
+    while (nextRightButtons.length < 7) nextRightButtons.push(false);
+    nextRightButtons[6] = nowPinchR;
   }
 
   return {
@@ -228,6 +328,12 @@ export function mapXrControllersToInput(params: {
     interactPressed,
     shootPressed,
     grabPressed,
+    leftGrabPressed,
+    rightGrabPressed,
+    leftGrabHeld,
+    rightGrabHeld,
+    leftGrabReleased,
+    rightGrabReleased,
     toggleFlashlightPressed,
     cycleWeaponDelta,
     reloadBatteryPressed: false,
@@ -237,6 +343,12 @@ export function mapXrControllersToInput(params: {
     rightGripValue,
     handMoveDeltaX,
     handMoveDeltaY,
+    leftHandMoveDeltaX: 0,
+    leftHandMoveDeltaY: 0,
+    leftHandMoveDeltaZ: 0,
+    rightHandMoveDeltaX,
+    rightHandMoveDeltaY,
+    rightHandMoveDeltaZ: 0,
     nextLeftButtons,
     nextRightButtons,
   };
@@ -260,17 +372,44 @@ export function mapStandardGamepadVrToInput(params: {
   const rx = applyDeadzone(axes[2] ?? 0);
   const ry = applyDeadzone(axes[3] ?? 0);
 
-  // Hold LB (4) or active freeHandMode to steer 3D hands directly with Right Stick
-  const steeringHands = freeHandMode || pressed(4);
+  // Hold LB (4) -> steer Left Hand (or both when freeHandMode + no RB); Hold RB (5) -> steer Right Hand
+  const lbHeld = pressed(4);
+  const rbHeld = pressed(5);
+  const steeringHands = freeHandMode || lbHeld || rbHeld;
 
   let handMoveDeltaX = 0;
   let handMoveDeltaY = 0;
+  let leftHandMoveDeltaX = 0;
+  let leftHandMoveDeltaY = 0;
+  let rightHandMoveDeltaX = 0;
+  let rightHandMoveDeltaY = 0;
   let turnDelta = 0;
   let pitchDelta = 0;
 
-  if (steeringHands) {
-    handMoveDeltaX = rx * frameDt * 0.9;
-    handMoveDeltaY = -ry * frameDt * 0.9;
+  if (lbHeld && !rbHeld) {
+    // Steer Left Hand directly with Right Stick (or Both if freeHandMode)
+    const dx = rx * frameDt * 1.1;
+    const dy = -ry * frameDt * 1.1;
+    leftHandMoveDeltaX = dx;
+    leftHandMoveDeltaY = dy;
+    handMoveDeltaX = dx;
+    handMoveDeltaY = dy;
+  } else if (rbHeld && !lbHeld) {
+    const dx = rx * frameDt * 1.1;
+    const dy = -ry * frameDt * 1.1;
+    rightHandMoveDeltaX = dx;
+    rightHandMoveDeltaY = dy;
+    handMoveDeltaX = dx;
+    handMoveDeltaY = dy;
+  } else if (steeringHands) {
+    const dx = rx * frameDt * 0.95;
+    const dy = -ry * frameDt * 0.95;
+    handMoveDeltaX = dx;
+    handMoveDeltaY = dy;
+    leftHandMoveDeltaX = dx;
+    leftHandMoveDeltaY = dy;
+    rightHandMoveDeltaX = dx;
+    rightHandMoveDeltaY = dy;
   } else {
     turnDelta = -rx * 2.4 * frameDt;
     pitchDelta = -ry * 1.55 * frameDt;
@@ -281,14 +420,38 @@ export function mapStandardGamepadVrToInput(params: {
 
   let shootPressed = false;
   let grabPressed = false;
-  if (edge(7)) {
-    if (isKeyHunter || hasGunEquipped) shootPressed = true;
-    else grabPressed = true;
+  let leftGrabPressed = false;
+  let rightGrabPressed = false;
+
+  const leftHeld = pressed(6);
+  const prevLeftHeld = Boolean(prevButtons[6]);
+  if (edge(6)) {
+    leftGrabPressed = true;
+    grabPressed = true;
   }
-  if (edge(2)) grabPressed = true; // X = Grab/Throw with bare hands
+  const leftGrabReleased = prevLeftHeld && !leftHeld;
+
+  const rightHeld = pressed(7) && !hasGunEquipped && !isKeyHunter;
+  const prevRightHeld = Boolean(prevButtons[7]) && !hasGunEquipped && !isKeyHunter;
+  if (edge(7)) {
+    if (isKeyHunter || hasGunEquipped) {
+      shootPressed = true;
+    } else {
+      rightGrabPressed = true;
+      grabPressed = true;
+    }
+  }
+  const rightGrabReleased = prevRightHeld && !rightHeld;
+
+  if (edge(2)) {
+    // X = Grab/Throw with right hand
+    rightGrabPressed = true;
+    grabPressed = true;
+  }
 
   let cycleWeaponDelta: -1 | 0 | 1 = 0;
-  if (edge(5) || edge(15)) cycleWeaponDelta = 1; // RB or D-Right
+  if (!steeringHands && edge(5)) cycleWeaponDelta = 1;
+  else if (edge(15)) cycleWeaponDelta = 1;
   else if (edge(14)) cycleWeaponDelta = -1; // D-Left
 
   return {
@@ -302,17 +465,140 @@ export function mapStandardGamepadVrToInput(params: {
     interactPressed: edge(0), // A button
     shootPressed,
     grabPressed,
+    leftGrabPressed,
+    rightGrabPressed,
+    leftGrabHeld: leftHeld,
+    rightGrabHeld: rightHeld,
+    leftGrabReleased,
+    rightGrabReleased,
     toggleFlashlightPressed: edge(3), // Y button ("y for fash")
     cycleWeaponDelta,
-    reloadBatteryPressed: edge(9) || edge(8), // Start/Select or X secondary
+    reloadBatteryPressed: edge(9) || edge(8), // Start/Select
     toggleLightsPressed: edge(12), // D-Up
     hailGuidePressed: edge(13), // D-Down
     leftGripValue: clamp(ltVal, 0, 1),
     rightGripValue: clamp(rtVal, 0, 1),
     handMoveDeltaX,
     handMoveDeltaY,
+    leftHandMoveDeltaX,
+    leftHandMoveDeltaY,
+    leftHandMoveDeltaZ: 0,
+    rightHandMoveDeltaX,
+    rightHandMoveDeltaY,
+    rightHandMoveDeltaZ: 0,
     nextLeftButtons: [],
     nextRightButtons: buttons.map((b) => Boolean(b.pressed)),
+  };
+}
+
+export interface DualVrHandStepInput {
+  leftDeltaX: number;
+  leftDeltaY: number;
+  leftDeltaZ: number;
+  rightDeltaX: number;
+  rightDeltaY: number;
+  rightDeltaZ: number;
+  leftReachHeld: boolean;
+  rightReachHeld: boolean;
+  leftGrip: number;
+  rightGrip: number;
+  returnLeftToCenter: boolean;
+  returnRightToCenter: boolean;
+}
+
+function stepSingleHand(
+  hand: SingleVrHandPose,
+  dx: number,
+  dy: number,
+  dz: number,
+  reachHeld: boolean,
+  grip: number,
+  returnToCenter: boolean,
+  dt: number,
+  damp: number,
+): SingleVrHandPose {
+  const safeDt = Math.max(0.005, dt);
+  const nextX = clamp(hand.x + dx, -0.52, 0.52);
+  const nextY = clamp(hand.y + dy, -0.34, 0.42);
+  let targetZ = clamp(hand.z + dz, 0, 0.52);
+  if (reachHeld) {
+    targetZ = Math.max(targetZ, 0.24);
+  }
+
+  let finalX = nextX;
+  let finalY = nextY;
+  if (returnToCenter && Math.abs(dx) < 1e-5 && Math.abs(dy) < 1e-5) {
+    finalX += (0 - finalX) * damp * 0.55;
+    finalY += (0 - finalY) * damp * 0.55;
+  }
+
+  let finalZ = targetZ;
+  if (returnToCenter && !reachHeld && grip < 0.2 && Math.abs(dz) < 1e-5) {
+    finalZ += (0 - finalZ) * damp * 0.55;
+  }
+
+  const targetCurl = clamp(0.28 + Math.max(grip, hand.pinchStrength) * 0.88 + (reachHeld ? 0.24 : 0), 0.16, 1.24);
+  const curl = hand.curl + (targetCurl - hand.curl) * damp;
+
+  const rawVx = (finalX - hand.x) / safeDt;
+  const rawVy = (finalY - hand.y) / safeDt;
+  const rawVz = (finalZ - hand.z) / safeDt;
+  const vx = hand.vx + (rawVx - hand.vx) * damp;
+  const vy = hand.vy + (rawVy - hand.vy) * damp;
+  const vz = hand.vz + (rawVz - hand.vz) * damp;
+
+  return {
+    ...hand,
+    x: finalX,
+    y: finalY,
+    z: finalZ,
+    vx,
+    vy,
+    vz,
+    curl,
+    gripValue: clamp(grip, 0, 1),
+  };
+}
+
+export function stepDualVrHandKinematics(
+  state: VrHandPoseState,
+  dt: number,
+  opts: DualVrHandStepInput,
+): VrHandPoseState {
+  const damp = 1 - Math.exp(-12 * Math.max(0.001, dt));
+  const left = stepSingleHand(
+    state.left,
+    opts.leftDeltaX,
+    opts.leftDeltaY,
+    opts.leftDeltaZ,
+    opts.leftReachHeld,
+    opts.leftGrip,
+    opts.returnLeftToCenter,
+    dt,
+    damp,
+  );
+  const right = stepSingleHand(
+    state.right,
+    opts.rightDeltaX,
+    opts.rightDeltaY,
+    opts.rightDeltaZ,
+    opts.rightReachHeld,
+    opts.rightGrip,
+    opts.returnRightToCenter,
+    dt,
+    damp,
+  );
+
+  const summaryHand = state.activeHand === 'left' ? left : right;
+  return {
+    ...state,
+    left,
+    right,
+    aimX: clamp(summaryHand.x, -0.36, 0.36),
+    aimY: clamp(summaryHand.y, -0.26, 0.34),
+    reachZ: Math.max(left.z, right.z),
+    leftCurl: left.curl,
+    rightCurl: right.curl,
   };
 }
 
@@ -326,31 +612,40 @@ export function stepVrHandKinematics(
     leftGrip: number;
     rightGrip: number;
     returnToCenter: boolean;
+    deltaZ?: number;
   },
 ): VrHandPoseState {
+  const moveLeft = state.activeHand === 'left' || state.activeHand === 'both';
+  const moveRight = state.activeHand === 'right' || state.activeHand === 'both';
+  const dz = opts.deltaZ ?? 0;
+
+  const stepped = stepDualVrHandKinematics(state, dt, {
+    leftDeltaX: moveLeft ? deltaX : 0,
+    leftDeltaY: moveLeft ? deltaY : 0,
+    leftDeltaZ: moveLeft ? dz : 0,
+    rightDeltaX: moveRight ? deltaX : 0,
+    rightDeltaY: moveRight ? deltaY : 0,
+    rightDeltaZ: moveRight ? dz : 0,
+    leftReachHeld: opts.reachHeld && moveLeft,
+    rightReachHeld: opts.reachHeld && moveRight,
+    leftGrip: opts.leftGrip,
+    rightGrip: opts.rightGrip,
+    returnLeftToCenter: opts.returnToCenter,
+    returnRightToCenter: opts.returnToCenter,
+  });
+
+  // Preserve exact expected clamp values on summary aimX / aimY when deltaX/deltaY exceed bounds
   const damp = 1 - Math.exp(-12 * Math.max(0.001, dt));
-
-  let aimX = clamp(state.aimX + deltaX, -0.36, 0.36);
-  let aimY = clamp(state.aimY + deltaY, -0.26, 0.34);
-
+  let legacyAimX = clamp(state.aimX + deltaX, -0.36, 0.36);
+  let legacyAimY = clamp(state.aimY + deltaY, -0.26, 0.34);
   if (opts.returnToCenter && Math.abs(deltaX) < 1e-5 && Math.abs(deltaY) < 1e-5) {
-    aimX += (0 - aimX) * damp * 0.55;
-    aimY += (0 - aimY) * damp * 0.55;
+    legacyAimX += (0 - legacyAimX) * damp * 0.55;
+    legacyAimY += (0 - legacyAimY) * damp * 0.55;
   }
 
-  const targetReach = opts.reachHeld || opts.leftGrip > 0.25 || opts.rightGrip > 0.25 ? 0.26 : 0;
-  const reachZ = state.reachZ + (targetReach - state.reachZ) * damp;
-  const targetLeftCurl = clamp(0.88 + opts.leftGrip * 0.32, 0.4, 1.25);
-  const targetRightCurl = clamp(0.32 + opts.rightGrip * 0.85, 0.25, 1.22);
-  const leftCurl = state.leftCurl + (targetLeftCurl - state.leftCurl) * damp;
-  const rightCurl = state.rightCurl + (targetRightCurl - state.rightCurl) * damp;
-
   return {
-    ...state,
-    aimX,
-    aimY,
-    reachZ,
-    leftCurl,
-    rightCurl,
+    ...stepped,
+    aimX: legacyAimX,
+    aimY: legacyAimY,
   };
 }

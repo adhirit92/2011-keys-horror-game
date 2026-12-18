@@ -9,6 +9,7 @@ import {
   Gamepad2,
   Glasses,
   Globe,
+  Hand,
   HardDrive,
   Laptop,
   Mic,
@@ -35,6 +36,7 @@ import {
 import { GameEngine } from '../game/GameEngine';
 import type { VolumeSettings } from '../game/audio';
 import { buildBackpackSummary, shouldShowMobileControls } from '../game/backpack';
+import type { ActiveVrHandSelection } from '../game/vrControls';
 import { CHAPTER_DEFS, PLAYER_SPAWNS, ROOM_HALF_D, ROOM_HALF_W, SHIP_ROOMS } from '../game/levelData';
 import type {
   ChapterId,
@@ -168,6 +170,7 @@ function makeDefaultPlayerHud(index: number): PlayerHudSnapshot {
     medkitShieldSeconds: 0,
     hasHands: true,
     grabbedPropLabel: null,
+    leftGrabbedPropLabel: null,
     hasGun: false,
     weaponsUnlocked: [],
     activeWeapon: 'sidearm',
@@ -473,6 +476,7 @@ export function GameShell() {
   );
   const [vrSupported, setVrSupported] = useState(false);
   const [vrFreeHand, setVrFreeHand] = useState(false);
+  const [vrActiveHand, setVrActiveHand] = useState<ActiveVrHandSelection>('both');
   const [vrMessage, setVrMessage] = useState<string | null>(null);
   const [gamepadCount, setGamepadCount] = useState(0);
   const [settings, setSettings] = useState<GameSettings>({
@@ -553,6 +557,9 @@ export function GameShell() {
       fuses: 0,
       hasHands: true,
       grabbedPropLabel: null,
+      leftGrabbedPropLabel: null,
+      leftHandHoverLabel: null,
+      rightHandHoverLabel: null,
       powerSupply: 100,
       battery: 100,
       batteries: 1,
@@ -683,7 +690,9 @@ export function GameShell() {
     engine.setMuted(loadedSettings.muted);
     setVrSupported(engine.isVrSupported());
     setVrFreeHand(engine.isVrFreeHandMode());
+    setVrActiveHand(engine.getVrActiveHand());
     engine.setOnVrFreeHandChange((active) => setVrFreeHand(active));
+    engine.setOnVrHandSelectChange((hand) => setVrActiveHand(hand));
     setGamepadCount(engine.getGamepadConnectedCount());
 
     const online = new OnlineClient(
@@ -1737,6 +1746,101 @@ export function GameShell() {
             >
               <div className="absolute left-1/2 top-0 bottom-0 w-px bg-sky-400/20" />
               <span className="sr-only">{vrFreeHand ? 'VR Free Hands On' : 'VR Tracking Ready'}</span>
+            </div>
+          )}
+
+          {/* Compact Dual-Hand VR Control Bar (only visible in VR mode or Free-Hand [Z] mode) */}
+          {(settings.platformMode === 'vr' || vrFreeHand) && !hud.activeTask && (
+            <div
+              data-testid="vr-dual-hand-bar"
+              className={`pointer-events-auto fixed left-3 z-20 grid grid-cols-2 gap-1 w-fit max-w-[260px] p-1.5 rounded-md bg-[#060d1c]/92 border border-sky-500/45 shadow-xl text-[10.5px] font-mono-tabular ${
+                mobileControlsVisible ? 'bottom-44' : 'max-xl:top-[208px] xl:bottom-4'
+              }`}
+            >
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="vr-hand-cycle-btn"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  const next = engineRef.current?.cycleVrActiveHand();
+                  if (next) setVrActiveHand(next);
+                }}
+                className="inline-flex items-center justify-center gap-1 px-2 py-1 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/60 text-sky-100 font-bold cursor-pointer whitespace-nowrap"
+              >
+                <Hand className="w-3 h-3 text-sky-300 shrink-0" />
+                <span>
+                  {vrActiveHand === 'both'
+                    ? 'Hands: L+R [X]'
+                    : vrActiveHand === 'left'
+                      ? 'Hand: L [X]'
+                      : 'Hand: R [X]'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="vr-freehand-toggle-btn"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  const next = engineRef.current?.toggleVrFreeHandMode();
+                  if (typeof next === 'boolean') setVrFreeHand(next);
+                }}
+                className={`px-2 py-1 rounded border font-bold cursor-pointer whitespace-nowrap ${
+                  vrFreeHand
+                    ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
+                    : 'bg-slate-800/90 border-slate-600 text-slate-300 hover:border-sky-400'
+                }`}
+              >
+                {vrFreeHand ? 'Free ON [Z]' : 'Free [Z]'}
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="vr-left-pick-btn"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  engineRef.current?.triggerVrGrab('left');
+                }}
+                className={`px-2 py-1 rounded border font-bold cursor-pointer whitespace-nowrap max-w-[122px] truncate ${
+                  hud.leftGrabbedPropLabel
+                    ? 'bg-cyan-500 text-slate-950 border-cyan-300'
+                    : hud.leftHandHoverLabel
+                      ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
+                      : 'bg-[#091224] border-cyan-500/45 text-cyan-200 hover:border-cyan-300'
+                }`}
+              >
+                {hud.leftGrabbedPropLabel
+                  ? `L: Drop ${hud.leftGrabbedPropLabel}`
+                  : hud.leftHandHoverLabel
+                    ? `L: ${hud.leftHandHoverLabel}`
+                    : 'L Pick [U]'}
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="vr-right-pick-btn"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  engineRef.current?.triggerVrGrab('right');
+                }}
+                className={`px-2 py-1 rounded border font-bold cursor-pointer whitespace-nowrap max-w-[122px] truncate ${
+                  hud.grabbedPropLabel
+                    ? 'bg-amber-400 text-slate-950 border-amber-200'
+                    : hud.rightHandHoverLabel
+                      ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
+                      : 'bg-[#091224] border-amber-500/45 text-amber-200 hover:border-amber-300'
+                }`}
+              >
+                {hud.grabbedPropLabel
+                  ? `R: Drop ${hud.grabbedPropLabel}`
+                  : hud.rightHandHoverLabel
+                    ? `R: ${hud.rightHandHoverLabel}`
+                    : 'R Pick [G]'}
+              </button>
             </div>
           )}
 
@@ -2801,14 +2905,14 @@ export function GameShell() {
                       >
                         <span>Left Stick / WASD · Move</span>
                         <span>Right Stick / Mouse · Turn &amp; Look</span>
-                        <span>Y Button / Y Key · Flashlight</span>
-                        <span>Z / Right-Drag / LB+Stick · Move Hands</span>
-                        <span>Trigger / Click · Grab Crate or Fire</span>
-                        <span>Grip / Left Trigger · Curl &amp; Aim Torch</span>
-                        <span>X / A / E · Interact, Doors &amp; Climb</span>
-                        <span>B / Q / [1–5] · Cycle Hands &amp; Guns</span>
-                        <span>L3 / Shift · Sprint</span>
-                        <span>R3 / C · Sneak / Crouch</span>
+                        <span>Z / Alt+Mouse / I J K O · Move Both 3D Hands</span>
+                        <span>X / Wheel · Cycle Hand (L+R/L/R) &amp; Reach</span>
+                        <span>LT / U / Right-Click · Left Hand Pick &amp; Throw</span>
+                        <span>RT / G / Left-Click · Right Hand Pick &amp; Fire</span>
+                        <span>LB+Stick / RB+Stick · Steer L / R Hand (Pad)</span>
+                        <span>XR Pinch / Grip · Native WebXR Hand Tracking</span>
+                        <span>Y Button / Y Key · Wrist Flashlight</span>
+                        <span>A / E · Interact, Doors &amp; Climb · B / Q · Weapons</span>
                       </div>
                       {vrMessage && (
                         <div className="text-[11px] font-mono-tabular text-amber-200">{vrMessage}</div>

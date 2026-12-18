@@ -67,6 +67,7 @@ import {
   closeTaskModal as simCloseTaskModal,
   completeShipTask as simCompleteShipTask,
   createInitialSimulation,
+  findHandPickTarget,
   finishCutscene,
   hailGuideVance,
   skipIntroCutscene,
@@ -74,10 +75,14 @@ import {
 } from './simulation';
 import { createProceduralTextures, type ProceduralTextureSet } from './textures';
 import {
+  computeXrHandPinch,
   createDefaultVrHandState,
+  cycleActiveVrHand,
   mapStandardGamepadVrToInput,
   mapXrControllersToInput,
+  stepDualVrHandKinematics,
   stepVrHandKinematics,
+  type ActiveVrHandSelection,
   type VrControllerSnapshot,
   type VrHandPoseState,
 } from './vrControls';
@@ -131,6 +136,16 @@ const _vrVec = new THREE.Vector3();
 const _vrTargetVec = new THREE.Vector3();
 const _vrQuat = new THREE.Quaternion();
 const _negZ = new THREE.Vector3(0, 0, -1);
+const _vrCamQuat = new THREE.Quaternion();
+const _lHandWorldPos = new THREE.Vector3();
+const _lHandWorldDir = new THREE.Vector3();
+const _rHandWorldPos = new THREE.Vector3();
+const _rHandWorldDir = new THREE.Vector3();
+const _lHandWorldVel = new THREE.Vector3();
+const _rHandWorldVel = new THREE.Vector3();
+const _prevLHandWorld = new THREE.Vector3();
+const _prevRHandWorld = new THREE.Vector3();
+const _rayTargetPos = new THREE.Vector3();
 
 interface ParticleSlot {
   active: boolean;
@@ -264,6 +279,10 @@ interface PlayerRig {
   muzzleLight: THREE.PointLight;
   avatar: THREE.Group;
   keyAvatar: THREE.Group;
+  leftHandRay: THREE.Line;
+  leftHandReticle: THREE.Mesh;
+  rightHandRay: THREE.Line;
+  rightHandReticle: THREE.Mesh;
 }
 
 interface ViewportRect {
@@ -410,6 +429,9 @@ export class GameEngine {
   private pendingInteract = [false, false, false, false];
   private pendingShoot = [false, false, false, false];
   private pendingGrab = [false, false, false, false];
+  private pendingLeftGrab = [false, false, false, false];
+  private pendingLeftGrabRelease = false;
+  private pendingRightGrabRelease = false;
   private pendingRedHand = [false, false, false, false];
   private pendingReloadBattery = [false, false, false, false];
   private pendingUseMedkit = [false, false, false, false];
@@ -439,8 +461,18 @@ export class GameEngine {
   private rightMouseMoved = false;
   private vrHandDeltaX = 0;
   private vrHandDeltaY = 0;
+  private vrLeftHandDeltaX = 0;
+  private vrLeftHandDeltaY = 0;
+  private vrLeftHandDeltaZ = 0;
+  private vrRightHandDeltaX = 0;
+  private vrRightHandDeltaY = 0;
+  private vrRightHandDeltaZ = 0;
+  private hasPrevWorldHands = false;
+  private leftHandHoverLabel: string | null = null;
+  private rightHandHoverLabel: string | null = null;
   private hasLastPointer = false;
   private onVrFreeHandChange: ((active: boolean) => void) | null = null;
+  private onVrHandSelectChange: ((hand: ActiveVrHandSelection) => void) | null = null;
   private touchForward = 0;
   private touchStrafe = 0;
   private touchSprintHeld = false;
@@ -732,32 +764,106 @@ export class GameEngine {
     this.onVrFreeHandChange = cb;
   }
 
+  public getVrActiveHand(): ActiveVrHandSelection {
+    return this.vrHandState.activeHand;
+  }
+
+  public setVrActiveHand(hand: ActiveVrHandSelection): void {
+    this.vrHandState = { ...this.vrHandState, activeHand: hand };
+    this.onVrHandSelectChange?.(hand);
+  }
+
+  public cycleVrActiveHand(): ActiveVrHandSelection {
+    const next = cycleActiveVrHand(this.vrHandState.activeHand);
+    this.setVrActiveHand(next);
+    return next;
+  }
+
+  public setOnVrHandSelectChange(cb: ((hand: ActiveVrHandSelection) => void) | null): void {
+    this.onVrHandSelectChange = cb;
+  }
+
+  public triggerVrGrab(hand: 'left' | 'right'): void {
+    this.audio.unlock();
+    if (hand === 'left') {
+      this.pendingLeftGrab[0] = true;
+    } else {
+      this.pendingGrab[0] = true;
+    }
+  }
+
   public toggleVrFreeHandMode(force?: boolean): boolean {
     const next = typeof force === 'boolean' ? force : !this.vrFreeHandMode;
     this.vrFreeHandMode = next;
-    this.vrHandState.freeHandMode = next;
+    this.vrHandState = { ...this.vrHandState, freeHandMode: next };
     this.hasLastPointer = false;
     this.onVrFreeHandChange?.(next);
     return next;
   }
 
-  public getVrHandPoseSnapshot(): { aimX: number; aimY: number; reachZ: number; freeHandMode: boolean } {
+  public getVrHandPoseSnapshot(): {
+    aimX: number;
+    aimY: number;
+    reachZ: number;
+    freeHandMode: boolean;
+    activeHand: ActiveVrHandSelection;
+    left: { x: number; y: number; z: number; curl: number };
+    right: { x: number; y: number; z: number; curl: number };
+  } {
     return {
       aimX: this.vrHandState.aimX,
       aimY: this.vrHandState.aimY,
       reachZ: this.vrHandState.reachZ,
       freeHandMode: this.vrFreeHandMode,
+      activeHand: this.vrHandState.activeHand,
+      left: {
+        x: this.vrHandState.left.x,
+        y: this.vrHandState.left.y,
+        z: this.vrHandState.left.z,
+        curl: this.vrHandState.left.curl,
+      },
+      right: {
+        x: this.vrHandState.right.x,
+        y: this.vrHandState.right.y,
+        z: this.vrHandState.right.z,
+        curl: this.vrHandState.right.curl,
+      },
     };
   }
 
-  public applyVrHandGesture(deltaX: number, deltaY: number, reachHeld = false): void {
-    this.vrHandDeltaX += deltaX;
-    this.vrHandDeltaY += deltaY;
-    this.vrHandState = stepVrHandKinematics(this.vrHandState, deltaX, deltaY, 0.05, {
-      reachHeld,
-      leftGrip: reachHeld ? 0.85 : 0,
-      rightGrip: reachHeld ? 0.85 : 0,
-      returnToCenter: false,
+  public applyVrHandGesture(
+    deltaX: number,
+    deltaY: number,
+    reachHeld = false,
+    targetHand?: ActiveVrHandSelection,
+    deltaZ = 0,
+  ): void {
+    const active = targetHand ?? this.vrHandState.activeHand;
+    const moveL = active === 'left' || active === 'both';
+    const moveR = active === 'right' || active === 'both';
+    if (moveL) {
+      this.vrLeftHandDeltaX += deltaX;
+      this.vrLeftHandDeltaY += deltaY;
+      this.vrLeftHandDeltaZ += deltaZ;
+    }
+    if (moveR) {
+      this.vrRightHandDeltaX += deltaX;
+      this.vrRightHandDeltaY += deltaY;
+      this.vrRightHandDeltaZ += deltaZ;
+    }
+    this.vrHandState = stepDualVrHandKinematics(this.vrHandState, 0.05, {
+      leftDeltaX: moveL ? deltaX : 0,
+      leftDeltaY: moveL ? deltaY : 0,
+      leftDeltaZ: moveL ? deltaZ : 0,
+      rightDeltaX: moveR ? deltaX : 0,
+      rightDeltaY: moveR ? deltaY : 0,
+      rightDeltaZ: moveR ? deltaZ : 0,
+      leftReachHeld: reachHeld && moveL,
+      rightReachHeld: reachHeld && moveR,
+      leftGrip: reachHeld && moveL ? 0.85 : 0,
+      rightGrip: reachHeld && moveR ? 0.85 : 0,
+      returnLeftToCenter: false,
+      returnRightToCenter: false,
     });
   }
 
@@ -933,6 +1039,40 @@ export class GameEngine {
     keyAvatar.visible = false;
     this.scene.add(keyAvatar);
 
+    const makeHandRay = (colorHex: number) => {
+      const rayGeo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, 0, -1.6),
+      ]);
+      const rayMat = new THREE.LineBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: 0.55,
+      });
+      const ray = new THREE.Line(rayGeo, rayMat);
+      ray.frustumCulled = false;
+      ray.visible = false;
+      this.scene.add(ray);
+
+      const ret = new THREE.Mesh(
+        new THREE.RingGeometry(0.032, 0.054, 18),
+        new THREE.MeshBasicMaterial({
+          color: colorHex,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 0.85,
+          depthTest: false,
+        }),
+      );
+      ret.renderOrder = 10;
+      ret.visible = false;
+      this.scene.add(ret);
+      return { ray, ret };
+    };
+
+    const leftPointer = makeHandRay(0x38bdf8);
+    const rightPointer = makeHandRay(0xfbbf24);
+
     return {
       xrRig,
       camera,
@@ -954,6 +1094,10 @@ export class GameEngine {
       muzzleLight,
       avatar,
       keyAvatar,
+      leftHandRay: leftPointer.ray,
+      leftHandReticle: leftPointer.ret,
+      rightHandRay: rightPointer.ray,
+      rightHandReticle: rightPointer.ret,
     };
   }
 
@@ -1712,6 +1856,7 @@ export class GameEngine {
     const canvas = this.renderer.domElement;
     canvas.addEventListener('mousedown', this.onCanvasMouseDown);
     canvas.addEventListener('contextmenu', this.onCanvasContextMenu);
+    canvas.addEventListener('wheel', this.onCanvasWheel, { passive: true });
     window.addEventListener('mousemove', this.onMouseMove);
     window.addEventListener('mouseup', this.onMouseUp);
   }
@@ -1726,9 +1871,19 @@ export class GameEngine {
     const canvas = this.renderer.domElement;
     canvas.removeEventListener('mousedown', this.onCanvasMouseDown);
     canvas.removeEventListener('contextmenu', this.onCanvasContextMenu);
+    canvas.removeEventListener('wheel', this.onCanvasWheel);
     window.removeEventListener('mousemove', this.onMouseMove);
     window.removeEventListener('mouseup', this.onMouseUp);
   }
+
+  private onCanvasWheel = (e: WheelEvent): void => {
+    if (this.sim.phase !== 'playing' || this.sim.activeTaskId) return;
+    if (this.settings.platformMode !== 'vr' && !this.vrFreeHandMode) return;
+    const dz = Math.max(-0.14, Math.min(0.14, -e.deltaY * 0.0011));
+    const hand = this.vrHandState.activeHand;
+    if (hand === 'left' || hand === 'both') this.vrLeftHandDeltaZ += dz;
+    if (hand === 'right' || hand === 'both') this.vrRightHandDeltaZ += dz;
+  };
 
   private onCanvasContextMenu = (e: MouseEvent): void => {
     e.preventDefault();
@@ -1740,12 +1895,22 @@ export class GameEngine {
     this.renderFrame();
   };
 
+  private clearHandDeltas(): void {
+    this.vrHandDeltaX = 0;
+    this.vrHandDeltaY = 0;
+    this.vrLeftHandDeltaX = 0;
+    this.vrLeftHandDeltaY = 0;
+    this.vrLeftHandDeltaZ = 0;
+    this.vrRightHandDeltaX = 0;
+    this.vrRightHandDeltaY = 0;
+    this.vrRightHandDeltaZ = 0;
+  }
+
   private onBlur = (): void => {
     this.keys.clear();
     this.isDraggingLook = false;
     this.isRightDraggingHands = false;
-    this.vrHandDeltaX = 0;
-    this.vrHandDeltaY = 0;
+    this.clearHandDeltas();
     this.hasLastPointer = false;
     this.touchForward = 0;
     this.touchStrafe = 0;
@@ -1758,8 +1923,7 @@ export class GameEngine {
       this.keys.clear();
       this.isDraggingLook = false;
       this.isRightDraggingHands = false;
-      this.vrHandDeltaX = 0;
-      this.vrHandDeltaY = 0;
+      this.clearHandDeltas();
       this.hasLastPointer = false;
       this.touchForward = 0;
       this.touchStrafe = 0;
@@ -1823,10 +1987,12 @@ export class GameEngine {
       if (isSingle) {
         if (code === 'KeyE') this.pendingInteract[0] = true;
         if (code === 'KeyG') this.pendingGrab[0] = true;
+        if (code === 'KeyU') this.pendingLeftGrab[0] = true;
         if (code === 'KeyH') this.hailGuide();
         if (code === 'KeyN') this.advanceDialog();
         if (code === 'KeyF' || code === 'KeyY') this.pendingToggleFlashlight[0] = true;
         if (code === 'KeyZ') this.toggleVrFreeHandMode();
+        if (code === 'KeyX') this.cycleVrActiveHand();
         if (code === 'KeyR') this.pendingReloadBattery[0] = true;
         if (code === 'KeyT') this.pendingUseMedkit[0] = true;
         if (code === 'KeyC') this.pendingSneakToggle[0] = true;
@@ -1930,7 +2096,9 @@ export class GameEngine {
         const p = this.sim.players[0];
         if (p.isKeyHunter || (p.hasGun && p.activeSlot >= 2)) {
           this.pendingShoot[0] = true;
-        } else if (p.hoverTarget && p.hoverTarget.kind !== 'prop' && !p.grabbedPropId) {
+        } else if (this.vrHandState.activeHand === 'left') {
+          this.pendingLeftGrab[0] = true;
+        } else if (p.hoverTarget && p.hoverTarget.kind !== 'prop' && !p.grabbedPropId && !this.vrFreeHandMode && this.settings.platformMode !== 'vr') {
           this.pendingInteract[0] = true;
         } else {
           this.pendingGrab[0] = true;
@@ -1943,6 +2111,25 @@ export class GameEngine {
     if (this.sim.phase !== 'playing' || this.sim.activeTaskId) return;
     const sensitivity = 0.0026;
     const isLocked = document.pointerLockElement === this.renderer.domElement;
+
+    const routeMouseHandDelta = (dx: number, dy: number, altLeftOnly: boolean) => {
+      const mx = dx * 0.0024;
+      const my = -dy * 0.0024;
+      if (altLeftOnly || this.vrHandState.activeHand === 'left') {
+        this.vrLeftHandDeltaX += mx;
+        this.vrLeftHandDeltaY += my;
+      } else if (this.vrHandState.activeHand === 'right') {
+        this.vrRightHandDeltaX += mx;
+        this.vrRightHandDeltaY += my;
+      } else {
+        this.vrLeftHandDeltaX += mx;
+        this.vrLeftHandDeltaY += my;
+        this.vrRightHandDeltaX += mx;
+        this.vrRightHandDeltaY += my;
+      }
+      this.vrHandDeltaX += mx;
+      this.vrHandDeltaY += my;
+    };
 
     if (this.isRightDraggingHands) {
       if (!isLocked && !this.hasLastPointer) {
@@ -1957,8 +2144,7 @@ export class GameEngine {
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
       this.hasLastPointer = true;
-      this.vrHandDeltaX += dx * 0.0022;
-      this.vrHandDeltaY -= dy * 0.0022;
+      routeMouseHandDelta(dx, dy, e.altKey);
       return;
     }
 
@@ -1975,10 +2161,9 @@ export class GameEngine {
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
       this.hasLastPointer = true;
-      this.vrHandDeltaX += dx * 0.0022;
-      this.vrHandDeltaY -= dy * 0.0022;
+      routeMouseHandDelta(dx, dy, e.altKey);
       // Gently pan head only near hand bounds so camera remains natural
-      if (Math.abs(this.vrHandState.aimX) > 0.31) {
+      if (Math.abs(this.vrHandState.aimX) > 0.34) {
         this.accumTurnDelta -= dx * sensitivity * 0.45;
       }
       return;
@@ -2003,7 +2188,7 @@ export class GameEngine {
       if (this.isRightDraggingHands) {
         const elapsed = performance.now() - this.rightMouseDownTime;
         if (!this.rightMouseMoved && elapsed < 260) {
-          this.pendingRedHand[0] = true;
+          this.pendingLeftGrab[0] = true;
         }
         this.isRightDraggingHands = false;
       }
@@ -2020,7 +2205,9 @@ export class GameEngine {
         const p = this.sim.players[0];
         if (p.isKeyHunter || (p.hasGun && p.activeSlot >= 2)) {
           this.pendingShoot[0] = true;
-        } else if (p.hoverTarget && p.hoverTarget.kind !== 'prop' && !p.grabbedPropId) {
+        } else if (this.vrHandState.activeHand === 'left') {
+          this.pendingLeftGrab[0] = true;
+        } else if (p.hoverTarget && p.hoverTarget.kind !== 'prop' && !p.grabbedPropId && !this.vrFreeHandMode && this.settings.platformMode !== 'vr') {
           this.pendingInteract[0] = true;
         } else {
           this.pendingGrab[0] = true;
@@ -2152,8 +2339,7 @@ export class GameEngine {
     this.keys.clear();
     this.isDraggingLook = false;
     this.isRightDraggingHands = false;
-    this.vrHandDeltaX = 0;
-    this.vrHandDeltaY = 0;
+    this.clearHandDeltas();
     if (phase !== 'playing') {
       this.audio.setChaseAudioActive(false);
       if (document.pointerLockElement === this.renderer.domElement) {
@@ -2463,10 +2649,25 @@ export class GameEngine {
       let vrLeftGrip = 0;
       let vrRightGrip = 0;
       let vrSteeringHands = this.vrFreeHandMode || this.isRightDraggingHands;
+      this.pendingLeftGrabRelease = false;
+      this.pendingRightGrabRelease = false;
 
-      // 1) WebXR Active Session Controllers (Left Stick Move, Right Stick Turn, Y for Flashlight, Tracked 3D Hands)
+      // Dedicated Left-Hand keyboard steering in 1P (I/K up/down, J/O left/right)
+      if (i === 0 && isSingle) {
+        const keyLx = (this.keys.has('KeyO') ? 1 : 0) - (this.keys.has('KeyJ') ? 1 : 0);
+        const keyLy = (this.keys.has('KeyI') ? 1 : 0) - (this.keys.has('KeyK') ? 1 : 0);
+        if (keyLx !== 0 || keyLy !== 0) {
+          this.vrLeftHandDeltaX += keyLx * frameDt * 1.15;
+          this.vrLeftHandDeltaY += keyLy * frameDt * 1.15;
+          vrSteeringHands = true;
+        }
+      }
+
+      // 1) WebXR Active Session Controllers + XRHand Finger Tracking
       if (i === 0 && this.renderer.xr.isPresenting) {
         const xrSession = this.renderer.xr.getSession();
+        const xrFrame = this.renderer.xr.getFrame?.() ?? null;
+        const xrRefSpace = this.renderer.xr.getReferenceSpace?.() ?? null;
         let leftXr: VrControllerSnapshot | null = null;
         let rightXr: VrControllerSnapshot | null = null;
         this.vrHandState.leftTrackedPos = null;
@@ -2476,19 +2677,57 @@ export class GameEngine {
 
         if (xrSession) {
           for (const source of xrSession.inputSources) {
-            if (!source.gamepad) continue;
-            const snap: VrControllerSnapshot = {
-              handedness: source.handedness === 'left' ? 'left' : 'right',
-              axes: source.gamepad.axes,
-              buttons: source.gamepad.buttons,
-            };
-            if (source.handedness === 'left') leftXr = snap;
-            else if (source.handedness === 'right') rightXr = snap;
+            let pinchStrength = 0;
+            if (source.hand && xrFrame && xrRefSpace && typeof xrFrame.getJointPose === 'function') {
+              const wristJoint = source.hand.get('wrist');
+              const thumbJoint = source.hand.get('thumb-tip');
+              const indexJoint = source.hand.get('index-finger-tip');
+              const wristPose = wristJoint ? xrFrame.getJointPose(wristJoint, xrRefSpace) : null;
+              const thumbPose = thumbJoint ? xrFrame.getJointPose(thumbJoint, xrRefSpace) : null;
+              const indexPose = indexJoint ? xrFrame.getJointPose(indexJoint, xrRefSpace) : null;
+              pinchStrength = computeXrHandPinch(
+                thumbPose ? thumbPose.transform.position : null,
+                indexPose ? indexPose.transform.position : null,
+              );
+              if (wristPose) {
+                const pos = {
+                  x: wristPose.transform.position.x,
+                  y: wristPose.transform.position.y,
+                  z: wristPose.transform.position.z,
+                };
+                const quat = {
+                  x: wristPose.transform.orientation.x,
+                  y: wristPose.transform.orientation.y,
+                  z: wristPose.transform.orientation.z,
+                  w: wristPose.transform.orientation.w,
+                };
+                if (source.handedness === 'left') {
+                  this.vrHandState.leftTrackedPos = pos;
+                  this.vrHandState.leftTrackedQuat = quat;
+                  this.vrHandState.left.pinchStrength = pinchStrength;
+                } else if (source.handedness === 'right') {
+                  this.vrHandState.rightTrackedPos = pos;
+                  this.vrHandState.rightTrackedQuat = quat;
+                  this.vrHandState.right.pinchStrength = pinchStrength;
+                }
+              }
+            }
+
+            if (source.gamepad || source.hand) {
+              const snap: VrControllerSnapshot = {
+                handedness: source.handedness === 'left' ? 'left' : 'right',
+                axes: source.gamepad ? source.gamepad.axes : [],
+                buttons: source.gamepad ? source.gamepad.buttons : [],
+                handPinch: pinchStrength,
+              };
+              if (source.handedness === 'left') leftXr = snap;
+              else if (source.handedness === 'right') rightXr = snap;
+            }
           }
         }
 
         for (const ctrl of this.xrControllers) {
-          if (ctrl.handedness === 'left') {
+          if (ctrl.handedness === 'left' && !this.vrHandState.leftTrackedPos) {
             this.vrHandState.leftTrackedPos = {
               x: ctrl.group.position.x,
               y: ctrl.group.position.y,
@@ -2500,7 +2739,7 @@ export class GameEngine {
               z: ctrl.group.quaternion.z,
               w: ctrl.group.quaternion.w,
             };
-          } else if (ctrl.handedness === 'right') {
+          } else if (ctrl.handedness === 'right' && !this.vrHandState.rightTrackedPos) {
             this.vrHandState.rightTrackedPos = {
               x: ctrl.group.position.x,
               y: ctrl.group.position.y,
@@ -2537,7 +2776,10 @@ export class GameEngine {
           if (xrInput.sneakTogglePressed) this.pendingSneakToggle[0] = true;
           if (xrInput.interactPressed) interactPressed = true;
           if (xrInput.shootPressed) shootPressed = true;
-          if (xrInput.grabPressed) this.pendingGrab[0] = true;
+          if (xrInput.leftGrabPressed) this.pendingLeftGrab[0] = true;
+          if (xrInput.rightGrabPressed) this.pendingGrab[0] = true;
+          if (xrInput.leftGrabReleased) this.pendingLeftGrabRelease = true;
+          if (xrInput.rightGrabReleased) this.pendingRightGrabRelease = true;
           if (xrInput.toggleFlashlightPressed) toggleFlashlightPressed = true;
           if (xrInput.cycleWeaponDelta !== 0 && p0) {
             const slots: (1 | 2 | 3 | 4 | 5)[] = [1];
@@ -2547,8 +2789,10 @@ export class GameEngine {
           }
           vrLeftGrip = Math.max(vrLeftGrip, xrInput.leftGripValue);
           vrRightGrip = Math.max(vrRightGrip, xrInput.rightGripValue);
-          this.vrHandDeltaX += xrInput.handMoveDeltaX;
-          this.vrHandDeltaY += xrInput.handMoveDeltaY;
+          this.vrLeftHandDeltaX += xrInput.leftHandMoveDeltaX;
+          this.vrLeftHandDeltaY += xrInput.leftHandMoveDeltaY;
+          this.vrRightHandDeltaX += xrInput.rightHandMoveDeltaX;
+          this.vrRightHandDeltaY += xrInput.rightHandMoveDeltaY;
           this.prevXrLeftButtons = xrInput.nextLeftButtons;
           this.prevXrRightButtons = xrInput.nextRightButtons;
         }
@@ -2577,7 +2821,10 @@ export class GameEngine {
           if (vrPad.sneakTogglePressed) this.pendingSneakToggle[0] = true;
           if (vrPad.interactPressed) interactPressed = true;
           if (vrPad.shootPressed) shootPressed = true;
-          if (vrPad.grabPressed) this.pendingGrab[0] = true;
+          if (vrPad.leftGrabPressed) this.pendingLeftGrab[0] = true;
+          if (vrPad.rightGrabPressed) this.pendingGrab[0] = true;
+          if (vrPad.leftGrabReleased) this.pendingLeftGrabRelease = true;
+          if (vrPad.rightGrabReleased) this.pendingRightGrabRelease = true;
           if (vrPad.toggleFlashlightPressed) toggleFlashlightPressed = true;
           if (vrPad.toggleLightsPressed) this.pendingToggleLights = true;
           if (vrPad.hailGuidePressed) this.hailGuide();
@@ -2590,10 +2837,17 @@ export class GameEngine {
           }
           vrLeftGrip = Math.max(vrLeftGrip, vrPad.leftGripValue);
           vrRightGrip = Math.max(vrRightGrip, vrPad.rightGripValue);
-          if (Math.abs(vrPad.handMoveDeltaX) > 0 || Math.abs(vrPad.handMoveDeltaY) > 0) {
+          if (
+            Math.abs(vrPad.leftHandMoveDeltaX) > 0 ||
+            Math.abs(vrPad.leftHandMoveDeltaY) > 0 ||
+            Math.abs(vrPad.rightHandMoveDeltaX) > 0 ||
+            Math.abs(vrPad.rightHandMoveDeltaY) > 0
+          ) {
             vrSteeringHands = true;
-            this.vrHandDeltaX += vrPad.handMoveDeltaX;
-            this.vrHandDeltaY += vrPad.handMoveDeltaY;
+            this.vrLeftHandDeltaX += vrPad.leftHandMoveDeltaX;
+            this.vrLeftHandDeltaY += vrPad.leftHandMoveDeltaY;
+            this.vrRightHandDeltaX += vrPad.rightHandMoveDeltaX;
+            this.vrRightHandDeltaY += vrPad.rightHandMoveDeltaY;
           }
           this.prevGamepadButtons[0] = vrPad.nextRightButtons;
         } else {
@@ -2679,22 +2933,133 @@ export class GameEngine {
         }
       }
 
+      let leftHandPosPayload: { x: number; y: number; z: number } | null = null;
+      let rightHandPosPayload: { x: number; y: number; z: number } | null = null;
+      let leftHandDirPayload: { x: number; y: number; z: number } | null = null;
+      let rightHandDirPayload: { x: number; y: number; z: number } | null = null;
+      let leftHandVelPayload: { x: number; y: number; z: number } | null = null;
+      let rightHandVelPayload: { x: number; y: number; z: number } | null = null;
+
       if (i === 0) {
         const pl0 = this.sim.players[0];
-        this.vrHandState = stepVrHandKinematics(
-          this.vrHandState,
-          this.vrHandDeltaX,
-          this.vrHandDeltaY,
-          frameDt,
-          {
-            reachHeld: Boolean(pl0?.grabbedPropId || this.pendingGrab[0] || this.pendingRedHand[0]),
-            leftGrip: vrLeftGrip,
-            rightGrip: vrRightGrip,
-            returnToCenter: !vrSteeringHands && !this.renderer.xr.isPresenting,
-          },
-        );
-        this.vrHandDeltaX = 0;
-        this.vrHandDeltaY = 0;
+        const vrActiveOrMoved =
+          this.vrFreeHandMode ||
+          this.settings.platformMode === 'vr' ||
+          this.renderer.xr.isPresenting ||
+          Math.abs(this.vrHandState.left.x) > 0.01 ||
+          Math.abs(this.vrHandState.left.y) > 0.01 ||
+          this.vrHandState.left.z > 0.01 ||
+          Math.abs(this.vrHandState.right.x) > 0.01 ||
+          Math.abs(this.vrHandState.right.y) > 0.01 ||
+          this.vrHandState.right.z > 0.01;
+
+        this.vrHandState = stepDualVrHandKinematics(this.vrHandState, frameDt, {
+          leftDeltaX: this.vrLeftHandDeltaX,
+          leftDeltaY: this.vrLeftHandDeltaY,
+          leftDeltaZ: this.vrLeftHandDeltaZ,
+          rightDeltaX: this.vrRightHandDeltaX,
+          rightDeltaY: this.vrRightHandDeltaY,
+          rightDeltaZ: this.vrRightHandDeltaZ,
+          leftReachHeld: Boolean(pl0?.leftGrabbedPropId || this.pendingLeftGrab[0]),
+          rightReachHeld: Boolean(pl0?.grabbedPropId || this.pendingGrab[0] || this.pendingRedHand[0]),
+          leftGrip: vrLeftGrip,
+          rightGrip: vrRightGrip,
+          returnLeftToCenter: !vrSteeringHands && !this.renderer.xr.isPresenting && this.settings.platformMode !== 'vr',
+          returnRightToCenter: !vrSteeringHands && !this.renderer.xr.isPresenting && this.settings.platformMode !== 'vr',
+        });
+        this.clearHandDeltas();
+
+        if (pl0 && this.playerRigs[0]) {
+          const rig = this.playerRigs[0];
+          const lx = this.vrHandState.left.x;
+          const ly = this.vrHandState.left.y;
+          const lz = this.vrHandState.left.z;
+          const rx = this.vrHandState.right.x;
+          const ry = this.vrHandState.right.y;
+          const rz = this.vrHandState.right.z;
+
+          if (this.renderer.xr.isPresenting && this.vrHandState.leftTrackedPos && this.vrHandState.leftTrackedQuat) {
+            rig.xrRig.updateMatrixWorld();
+            _lHandWorldPos
+              .set(
+                this.vrHandState.leftTrackedPos.x,
+                this.vrHandState.leftTrackedPos.y,
+                this.vrHandState.leftTrackedPos.z,
+              )
+              .applyMatrix4(rig.xrRig.matrixWorld);
+            _vrQuat.set(
+              this.vrHandState.leftTrackedQuat.x,
+              this.vrHandState.leftTrackedQuat.y,
+              this.vrHandState.leftTrackedQuat.z,
+              this.vrHandState.leftTrackedQuat.w,
+            );
+            rig.xrRig.getWorldQuaternion(_vrCamQuat);
+            _vrCamQuat.multiply(_vrQuat);
+            _lHandWorldDir.copy(_negZ).applyQuaternion(_vrCamQuat).normalize();
+          } else {
+            rig.camera.position.set(pl0.x, pl0.y, pl0.z);
+            rig.camera.rotation.set(pl0.pitch, pl0.yaw, 0, 'YXZ');
+            rig.camera.updateMatrixWorld();
+            _lHandWorldPos
+              .set(-0.235 + lx * 0.72, -0.21 + ly * 0.68, -0.44 - lz * 0.85)
+              .applyMatrix4(rig.camera.matrixWorld);
+            _lHandWorldDir
+              .set(lx * 0.9, ly * 0.8, -1)
+              .normalize()
+              .applyQuaternion(rig.camera.quaternion)
+              .normalize();
+          }
+
+          if (this.renderer.xr.isPresenting && this.vrHandState.rightTrackedPos && this.vrHandState.rightTrackedQuat) {
+            rig.xrRig.updateMatrixWorld();
+            _rHandWorldPos
+              .set(
+                this.vrHandState.rightTrackedPos.x,
+                this.vrHandState.rightTrackedPos.y,
+                this.vrHandState.rightTrackedPos.z,
+              )
+              .applyMatrix4(rig.xrRig.matrixWorld);
+            _vrQuat.set(
+              this.vrHandState.rightTrackedQuat.x,
+              this.vrHandState.rightTrackedQuat.y,
+              this.vrHandState.rightTrackedQuat.z,
+              this.vrHandState.rightTrackedQuat.w,
+            );
+            rig.xrRig.getWorldQuaternion(_vrCamQuat);
+            _vrCamQuat.multiply(_vrQuat);
+            _rHandWorldDir.copy(_negZ).applyQuaternion(_vrCamQuat).normalize();
+          } else {
+            _rHandWorldPos
+              .set(0.255 + rx * 0.72, -0.21 + ry * 0.68, -0.44 - rz * 0.85)
+              .applyMatrix4(rig.camera.matrixWorld);
+            _rHandWorldDir
+              .set(rx * 0.9, ry * 0.8, -1)
+              .normalize()
+              .applyQuaternion(rig.camera.quaternion)
+              .normalize();
+          }
+
+          const safeDt = Math.max(0.008, frameDt);
+          if (this.hasPrevWorldHands) {
+            _lHandWorldVel.copy(_lHandWorldPos).sub(_prevLHandWorld).divideScalar(safeDt);
+            _rHandWorldVel.copy(_rHandWorldPos).sub(_prevRHandWorld).divideScalar(safeDt);
+          } else {
+            _lHandWorldVel.set(0, 0, 0);
+            _rHandWorldVel.set(0, 0, 0);
+            this.hasPrevWorldHands = true;
+          }
+          _prevLHandWorld.copy(_lHandWorldPos);
+          _prevRHandWorld.copy(_rHandWorldPos);
+
+          if (vrActiveOrMoved || pl0.leftGrabbedPropId || pl0.grabbedPropId) {
+            leftHandPosPayload = { x: _lHandWorldPos.x, y: _lHandWorldPos.y, z: _lHandWorldPos.z };
+            leftHandDirPayload = { x: _lHandWorldDir.x, y: _lHandWorldDir.y, z: _lHandWorldDir.z };
+            leftHandVelPayload = { x: _lHandWorldVel.x, y: _lHandWorldVel.y, z: _lHandWorldVel.z };
+            rightHandPosPayload = { x: _rHandWorldPos.x, y: _rHandWorldPos.y, z: _rHandWorldPos.z };
+            rightHandDirPayload = { x: _rHandWorldDir.x, y: _rHandWorldDir.y, z: _rHandWorldDir.z };
+            rightHandVelPayload = { x: _rHandWorldVel.x, y: _rHandWorldVel.y, z: _rHandWorldVel.z };
+          }
+        }
       }
 
       inputs.push({
@@ -2708,7 +3073,16 @@ export class GameEngine {
         interactPressed,
         shootPressed,
         grabPressed: this.pendingGrab[i],
+        leftGrabPressed: this.pendingLeftGrab[i],
+        leftGrabReleased: i === 0 ? this.pendingLeftGrabRelease : false,
+        rightGrabReleased: i === 0 ? this.pendingRightGrabRelease : false,
         redHandPressed: this.pendingRedHand[i],
+        leftHandPos: leftHandPosPayload,
+        rightHandPos: rightHandPosPayload,
+        leftHandDir: leftHandDirPayload,
+        rightHandDir: rightHandDirPayload,
+        leftHandVel: leftHandVelPayload,
+        rightHandVel: rightHandVelPayload,
         reloadBatteryPressed,
         useMedkitPressed,
         toggleLightsPressed: i === 0 ? this.pendingToggleLights : false,
@@ -2787,7 +3161,16 @@ export class GameEngine {
           interactPressed: isFirst ? g.interactPressed : false,
           shootPressed: isFirst ? g.shootPressed : false,
           grabPressed: isFirst ? g.grabPressed : false,
+          leftGrabPressed: isFirst ? g.leftGrabPressed : false,
+          leftGrabReleased: isFirst ? g.leftGrabReleased : false,
+          rightGrabReleased: isFirst ? g.rightGrabReleased : false,
           redHandPressed: isFirst ? g.redHandPressed : false,
+          leftHandPos: g.leftHandPos,
+          rightHandPos: g.rightHandPos,
+          leftHandDir: g.leftHandDir,
+          rightHandDir: g.rightHandDir,
+          leftHandVel: isFirst ? g.leftHandVel : null,
+          rightHandVel: isFirst ? g.rightHandVel : null,
           reloadBatteryPressed: isFirst ? g.reloadBatteryPressed : false,
           useMedkitPressed: isFirst ? g.useMedkitPressed : false,
           toggleLightsPressed: isFirst ? g.toggleLightsPressed : false,
@@ -2806,6 +3189,7 @@ export class GameEngine {
         this.pendingInteract[i] = false;
         this.pendingShoot[i] = false;
         this.pendingGrab[i] = false;
+        this.pendingLeftGrab[i] = false;
         this.pendingRedHand[i] = false;
         this.pendingReloadBattery[i] = false;
         this.pendingUseMedkit[i] = false;
@@ -2813,6 +3197,8 @@ export class GameEngine {
         this.pendingSneakToggle[i] = false;
         this.pendingEquipSlot[i] = null;
       }
+      this.pendingLeftGrabRelease = false;
+      this.pendingRightGrabRelease = false;
       this.pendingToggleLights = false;
       this.pendingLightsOn = false;
       this.pendingLightsOff = false;
@@ -3315,19 +3701,35 @@ export class GameEngine {
         rig.handFlashlight.visible = p.alive && !p.isKeyHunter && !showGun && !p.hidingSpotId;
         rig.handsRig.group.visible = p.alive && !p.isKeyHunter && !showGun && !p.hidingSpotId;
 
-        // Animate articulated real left & right hands (supports WebXR 6-DOF controllers & VR Free-Hand movement)
-        const heldProp = p.grabbedPropId
+        // Animate articulated real left & right hands independently (WebXR 6-DOF controllers/XRHand & VR Free-Hand)
+        const heldPropRight = p.grabbedPropId
           ? sim.movableProps.find((m) => m.id === p.grabbedPropId) ?? null
           : null;
-        const vrX = i === 0 ? this.vrHandState.aimX : 0;
-        const vrY = i === 0 ? this.vrHandState.aimY : 0;
-        const vrReach = i === 0 ? this.vrHandState.reachZ : 0;
+        const heldPropLeft = p.leftGrabbedPropId
+          ? sim.movableProps.find((m) => m.id === p.leftGrabbedPropId) ?? null
+          : null;
+        const vrLX = i === 0 ? this.vrHandState.left.x : 0;
+        const vrLY = i === 0 ? this.vrHandState.left.y : 0;
+        const vrLZ = i === 0 ? this.vrHandState.left.z : 0;
+        const vrRX = i === 0 ? this.vrHandState.right.x : 0;
+        const vrRY = i === 0 ? this.vrHandState.right.y : 0;
+        const vrRZ = i === 0 ? this.vrHandState.right.z : 0;
         const leftTracked = i === 0 && this.renderer.xr.isPresenting ? this.vrHandState.leftTrackedPos : null;
         const rightTracked = i === 0 && this.renderer.xr.isPresenting ? this.vrHandState.rightTrackedPos : null;
+        const wristTorchMode =
+          i === 0 &&
+          (this.vrFreeHandMode ||
+            this.settings.platformMode === 'vr' ||
+            this.renderer.xr.isPresenting ||
+            Boolean(heldPropLeft) ||
+            Math.abs(vrLX) > 0.02 ||
+            Math.abs(vrLY) > 0.02 ||
+            vrLZ > 0.02);
 
         if (rig.handsRig.group.visible) {
           const handBreath = Math.sin(tSec * 2.5 + i) * 0.006;
-          const reachFrac = heldProp ? 1.0 : Math.min(1, p.handReachTimer * 3.8);
+          const reachFracR = heldPropRight ? 0.65 : Math.min(1, p.handReachTimer * 3.8);
+          const reachFracL = heldPropLeft ? 0.65 : Math.min(1, p.leftHandReachTimer * 3.8);
 
           if (leftTracked && this.vrHandState.leftTrackedQuat) {
             rig.camera.updateMatrix();
@@ -3348,25 +3750,31 @@ export class GameEngine {
             rig.handFlashlight.quaternion.copy(_vrQuat);
           } else {
             rig.handsRig.leftArm.position.set(
-              -0.235 + vrX * 0.45,
-              -0.21 + handBreath + vrY * 0.55,
-              -0.34 - vrReach * 0.35,
+              -0.235 + reachFracL * 0.05 + vrLX * 0.72,
+              -0.21 + handBreath + reachFracL * 0.04 + vrLY * 0.68,
+              -0.34 - reachFracL * 0.24 - vrLZ * 0.85,
             );
             rig.handsRig.leftArm.rotation.set(
-              0.16 + vrY * 0.9,
-              -0.18 - vrX * 1.1,
-              0.36 - vrX * 0.35,
+              0.14 - reachFracL * 0.22 + vrLY * 0.95,
+              -0.02 - vrLX * 1.15,
+              0.2 - reachFracL * 0.1 - vrLX * 0.26,
             );
-            rig.handFlashlight.position.set(
-              -0.235 + vrX * 0.45,
-              -0.185 + handBreath + vrY * 0.55,
-              -0.405 - vrReach * 0.35,
-            );
-            rig.handFlashlight.rotation.set(
-              0.08 + vrY * 0.9,
-              -0.12 - vrX * 1.1,
-              0,
-            );
+            if (wristTorchMode) {
+              // Mount torch cleanly onto left outer forearm cuff so palm & fingers stay completely free to pick objects
+              rig.handFlashlight.position.set(
+                -0.285 + vrLX * 0.72,
+                -0.145 + handBreath + vrLY * 0.68,
+                -0.29 - vrLZ * 0.85,
+              );
+              rig.handFlashlight.rotation.set(0.08 + vrLY * 0.85, -0.1 - vrLX * 1.05, 0);
+            } else {
+              rig.handFlashlight.position.set(
+                -0.235 + vrLX * 0.72,
+                -0.185 + handBreath + vrLY * 0.68,
+                -0.405 - vrLZ * 0.85,
+              );
+              rig.handFlashlight.rotation.set(0.08 + vrLY * 0.9, -0.12 - vrLX * 1.1, 0);
+            }
           }
 
           if (rightTracked && this.vrHandState.rightTrackedQuat) {
@@ -3386,26 +3794,35 @@ export class GameEngine {
             rig.handsRig.rightArm.quaternion.copy(_vrQuat);
           } else {
             rig.handsRig.rightArm.position.set(
-              0.255 - reachFrac * 0.08 + vrX * 0.72,
-              -0.21 - handBreath + reachFrac * 0.05 + vrY * 0.68,
-              -0.36 - reachFrac * 0.26 - vrReach * 0.55,
+              0.255 - reachFracR * 0.08 + vrRX * 0.72,
+              -0.21 - handBreath + reachFracR * 0.05 + vrRY * 0.68,
+              -0.36 - reachFracR * 0.26 - vrRZ * 0.85,
             );
             rig.handsRig.rightArm.rotation.set(
-              0.14 - reachFrac * 0.24 + vrY * 0.95,
-              0.16 - vrX * 1.15,
-              -0.26 + reachFrac * 0.16 - vrX * 0.3,
+              0.12 - reachFracR * 0.24 + vrRY * 0.95,
+              0.02 - vrRX * 1.15,
+              -0.22 + reachFracR * 0.14 - vrRX * 0.28,
             );
           }
 
-          const lCurl = i === 0 ? this.vrHandState.leftCurl : 0.95;
+          const lCurl = heldPropLeft
+            ? 1.08
+            : reachFracL > 0.1
+              ? 0.72
+              : i === 0
+                ? wristTorchMode
+                  ? this.vrHandState.left.curl
+                  : 0.95
+                : 0.95;
           for (let fi = 0; fi < rig.handsRig.leftFingers.length; fi++) {
             const f = rig.handsRig.leftFingers[fi];
             f.rotation.x = -lCurl * 0.65;
             const mid = f.children[2] as THREE.Group | undefined;
             if (mid) mid.rotation.x = -lCurl * 0.9;
           }
+          rig.handsRig.leftThumb.rotation.x = -lCurl * 0.45;
 
-          const curl = heldProp ? 1.05 : reachFrac > 0.1 ? 0.72 : i === 0 ? this.vrHandState.rightCurl : 0.32;
+          const curl = heldPropRight ? 1.08 : reachFracR > 0.1 ? 0.72 : i === 0 ? this.vrHandState.right.curl : 0.32;
           for (let fi = 0; fi < rig.handsRig.rightFingers.length; fi++) {
             const f = rig.handsRig.rightFingers[fi];
             f.rotation.x = -curl * 0.65;
@@ -3431,8 +3848,8 @@ export class GameEngine {
             activeGunMesh.position.copy(_vrVec);
             activeGunMesh.quaternion.copy(_vrQuat);
           } else {
-            activeGunMesh.position.set(0.23 + vrX * 0.55, -0.22 + vrY * 0.5, -0.38 - vrReach * 0.25);
-            activeGunMesh.rotation.set(0.02 + vrY * 0.8, 0.05 - vrX * 0.95, 0);
+            activeGunMesh.position.set(0.23 + vrRX * 0.55, -0.22 + vrRY * 0.5, -0.38 - vrRZ * 0.35);
+            activeGunMesh.rotation.set(0.02 + vrRY * 0.8, 0.05 - vrRX * 0.95, 0);
           }
         }
 
@@ -3448,10 +3865,10 @@ export class GameEngine {
             rig.flashlightDust.position.copy(_vrVec);
             rig.flashlightDust.quaternion.copy(rig.handFlashlight.quaternion);
           } else {
-            const aimSpotX = -0.21 + vrX * 0.45;
-            const aimSpotY = -0.165 + vrY * 0.55;
-            const aimSpotZ = -0.545 - vrReach * 0.35;
-            _vrTargetVec.set(vrX * 9.5, -0.04 + vrY * 8.5, -14.0);
+            const aimSpotX = (wristTorchMode ? -0.265 : -0.21) + vrLX * 0.68;
+            const aimSpotY = (wristTorchMode ? -0.145 : -0.165) + vrLY * 0.65;
+            const aimSpotZ = (wristTorchMode ? -0.45 : -0.545) - vrLZ * 0.85;
+            _vrTargetVec.set(vrLX * 9.5, -0.04 + vrLY * 8.5, -14.0);
             rig.flashlightSpot.position.set(aimSpotX, aimSpotY, aimSpotZ);
             rig.flashlightTarget.position.copy(_vrTargetVec);
             _vrVec.set(aimSpotX, aimSpotY, aimSpotZ);
@@ -3461,6 +3878,93 @@ export class GameEngine {
             rig.flashlightCone.quaternion.copy(_vrQuat);
             rig.flashlightDust.position.set(aimSpotX, aimSpotY, aimSpotZ);
             rig.flashlightDust.quaternion.copy(_vrQuat);
+          }
+
+          // Update subtle VR Hand Aim Rays & Reticles when VR / Free-Hand Mode is active
+          const showVrRays =
+            sim.phase === 'playing' &&
+            rig.handsRig.group.visible &&
+            (this.settings.platformMode === 'vr' ||
+              this.vrFreeHandMode ||
+              this.renderer.xr.isPresenting ||
+              Math.abs(vrLX) > 0.02 ||
+              Math.abs(vrLY) > 0.02 ||
+              vrLZ > 0.02 ||
+              Math.abs(vrRX) > 0.02 ||
+              Math.abs(vrRY) > 0.02 ||
+              vrRZ > 0.02);
+
+          if (showVrRays) {
+            rig.camera.updateMatrixWorld();
+            rig.handsRig.group.updateMatrixWorld(true);
+            const updateRayAndReticle = (
+              hand: 'left' | 'right',
+              armGroup: THREE.Group,
+              ray: THREE.Line,
+              reticle: THREE.Mesh,
+              held: boolean,
+              baseColor: number,
+            ) => {
+              if (held) {
+                ray.visible = false;
+                reticle.visible = false;
+                return null;
+              }
+              _vrVec.set(0, 0, -0.1).applyMatrix4(armGroup.matrixWorld);
+              armGroup.getWorldQuaternion(_vrQuat);
+              _vrTargetVec.copy(_negZ).applyQuaternion(_vrQuat).normalize();
+              const pick = findHandPickTarget(
+                sim,
+                p,
+                { x: _vrVec.x, y: _vrVec.y, z: _vrVec.z },
+                { x: _vrTargetVec.x, y: _vrTargetVec.y, z: _vrTargetVec.z },
+              );
+              const beamDist = pick ? Math.min(3.8, Math.max(0.25, pick.dist)) : 1.5;
+              if (pick) {
+                _rayTargetPos.set(pick.x, pick.y, pick.z);
+              } else {
+                _rayTargetPos.copy(_vrVec).addScaledVector(_vrTargetVec, beamDist);
+              }
+              const posAttr = ray.geometry.getAttribute('position') as THREE.BufferAttribute;
+              posAttr.setXYZ(0, _vrVec.x, _vrVec.y, _vrVec.z);
+              posAttr.setXYZ(1, _rayTargetPos.x, _rayTargetPos.y, _rayTargetPos.z);
+              posAttr.needsUpdate = true;
+              ray.visible = true;
+              const rayMat = ray.material as THREE.LineBasicMaterial;
+              const retMat = reticle.material as THREE.MeshBasicMaterial;
+              rayMat.color.setHex(pick ? 0x34d399 : baseColor);
+              rayMat.opacity = pick ? 0.78 : 0.36;
+              retMat.color.setHex(pick ? 0x34d399 : baseColor);
+              reticle.position.copy(_rayTargetPos);
+              reticle.lookAt(rig.camera.getWorldPosition(_vrVec));
+              reticle.scale.setScalar(pick ? 1.45 + Math.sin(tSec * 8) * 0.15 : 0.85);
+              reticle.visible = true;
+              return pick ? pick.label : null;
+            };
+
+            this.leftHandHoverLabel = updateRayAndReticle(
+              'left',
+              rig.handsRig.leftArm,
+              rig.leftHandRay,
+              rig.leftHandReticle,
+              Boolean(heldPropLeft),
+              0x38bdf8,
+            );
+            this.rightHandHoverLabel = updateRayAndReticle(
+              'right',
+              rig.handsRig.rightArm,
+              rig.rightHandRay,
+              rig.rightHandReticle,
+              Boolean(heldPropRight),
+              0xfbbf24,
+            );
+          } else {
+            rig.leftHandRay.visible = false;
+            rig.leftHandReticle.visible = false;
+            rig.rightHandRay.visible = false;
+            rig.rightHandReticle.visible = false;
+            this.leftHandHoverLabel = null;
+            this.rightHandHoverLabel = null;
           }
         }
 
@@ -3905,7 +4409,10 @@ export class GameEngine {
 
   private emitHud(force: boolean): void {
     if (force || !this.disposed) {
-      this.onHudChange(buildHudSnapshot(this.sim));
+      const snap = buildHudSnapshot(this.sim);
+      snap.leftHandHoverLabel = this.leftHandHoverLabel;
+      snap.rightHandHoverLabel = this.rightHandHoverLabel;
+      this.onHudChange(snap);
     }
   }
 

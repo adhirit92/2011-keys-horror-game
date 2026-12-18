@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyDeadzone,
+  computeXrHandPinch,
   createDefaultVrHandState,
+  cycleActiveVrHand,
   extractStickAxes,
   mapStandardGamepadVrToInput,
   mapXrControllersToInput,
+  stepDualVrHandKinematics,
   stepVrHandKinematics,
 } from './vrControls';
 
@@ -74,6 +77,8 @@ test('VR Y button toggles flashlight and X/A interact on edge press', () => {
   assert.equal(first.toggleFlashlightPressed, true, 'Y button toggles flashlight');
   assert.equal(first.interactPressed, true, 'X button triggers interact');
   assert.equal(first.grabPressed, true, 'Right trigger grabs with bare hands');
+  assert.equal(first.rightGrabPressed, true, 'Right grab edge fires independently');
+  assert.equal(first.leftGrabPressed, false, 'Left grab stays false when left trigger is open');
   assert.equal(first.cycleWeaponDelta, 1, 'B button cycles weapon');
 
   // Holding Y on the next frame must NOT re-toggle flashlight
@@ -103,6 +108,60 @@ test('VR Y button toggles flashlight and X/A interact on edge press', () => {
   assert.equal(held.interactPressed, false);
 });
 
+test('VR Left and Right triggers & XR hand pinch fire independent grab press and release edges', () => {
+  const pressed = mapXrControllersToInput({
+    left: {
+      handedness: 'left',
+      axes: [],
+      buttons: [{ pressed: false }],
+      handPinch: 0.92,
+    },
+    right: {
+      handedness: 'right',
+      axes: [],
+      buttons: [{ pressed: true, value: 0.95 }],
+    },
+    prevLeftButtons: [],
+    prevRightButtons: [],
+    frameDt: 0.016,
+    hasGunEquipped: false,
+    isKeyHunter: false,
+    freeHandMode: true,
+    allowStickPitch: false,
+  });
+
+  assert.equal(pressed.leftGrabPressed, true);
+  assert.equal(pressed.leftGrabHeld, true);
+  assert.equal(pressed.rightGrabPressed, true);
+  assert.equal(pressed.rightGrabHeld, true);
+
+  // Release left pinch while keeping right trigger held
+  const releasedLeft = mapXrControllersToInput({
+    left: {
+      handedness: 'left',
+      axes: [],
+      buttons: [{ pressed: false }],
+      handPinch: 0.1,
+    },
+    right: {
+      handedness: 'right',
+      axes: [],
+      buttons: [{ pressed: true, value: 0.95 }],
+    },
+    prevLeftButtons: pressed.nextLeftButtons,
+    prevRightButtons: pressed.nextRightButtons,
+    frameDt: 0.016,
+    hasGunEquipped: false,
+    isKeyHunter: false,
+    freeHandMode: true,
+    allowStickPitch: false,
+  });
+
+  assert.equal(releasedLeft.leftGrabReleased, true);
+  assert.equal(releasedLeft.rightGrabReleased, false);
+  assert.equal(releasedLeft.rightGrabHeld, true);
+});
+
 test('Standard gamepad in VR mode maps Left Stick to move, Y to flashlight, and LB+RightStick to move hands', () => {
   const buttons = Array.from({ length: 16 }, () => ({ pressed: false, value: 0 }));
   buttons[3] = { pressed: true, value: 1 }; // Y = Flashlight
@@ -128,6 +187,41 @@ test('Standard gamepad in VR mode maps Left Stick to move, Y to flashlight, and 
   assert.equal(res.turnDelta, 0, 'right stick steers 3D hands instead of turning camera while LB held');
   assert.ok(res.handMoveDeltaX > 0.02);
   assert.ok(res.handMoveDeltaY > 0.02);
+  assert.ok(res.leftHandMoveDeltaX > 0.02);
+  assert.equal(res.rightHandMoveDeltaX, 0, 'LB steers only Left Hand when RB is not held');
+});
+
+test('Dual-hand VR kinematics move Left and Right hands independently and compute swing velocity', () => {
+  let state = createDefaultVrHandState();
+  state = stepDualVrHandKinematics(state, 0.05, {
+    leftDeltaX: -0.22,
+    leftDeltaY: 0.14,
+    leftDeltaZ: 0.25,
+    rightDeltaX: 0.24,
+    rightDeltaY: -0.08,
+    rightDeltaZ: 0.35,
+    leftReachHeld: true,
+    rightReachHeld: false,
+    leftGrip: 0.9,
+    rightGrip: 0.1,
+    returnLeftToCenter: false,
+    returnRightToCenter: false,
+  });
+
+  assert.ok(state.left.x < -0.2, 'left hand moved left independently');
+  assert.ok(state.right.x > 0.2, 'right hand moved right independently');
+  assert.ok(state.left.y > 0.1 && state.right.y < -0.05, 'Y positions differ independently');
+  assert.ok(state.left.vx < -1.5 && state.right.vx > 1.5, 'per-hand swing velocity tracked');
+  assert.ok(state.left.curl > state.right.curl, 'gripping left hand curls fingers more than open right hand');
+});
+
+test('cycleActiveVrHand and computeXrHandPinch behave deterministically', () => {
+  assert.equal(cycleActiveVrHand('both'), 'left');
+  assert.equal(cycleActiveVrHand('left'), 'right');
+  assert.equal(cycleActiveVrHand('right'), 'both');
+
+  assert.equal(computeXrHandPinch({ x: 0, y: 1, z: 0 }, { x: 0.015, y: 1, z: 0 }), 1);
+  assert.equal(computeXrHandPinch({ x: 0, y: 1, z: 0 }, { x: 0.15, y: 1, z: 0 }), 0);
 });
 
 test('VR hand kinematics clamp 3D offsets, curl fingers on grip, and smooth back when released', () => {

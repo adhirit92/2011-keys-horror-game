@@ -817,10 +817,10 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
 
   const outerBeam = gctx.createRadialGradient(256, 256, 0, 256, 256, 252);
   outerBeam.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
-  outerBeam.addColorStop(0.32, 'rgba(255, 255, 255, 0.90)');
-  outerBeam.addColorStop(0.56, 'rgba(255, 255, 255, 0.66)');
-  outerBeam.addColorStop(0.76, 'rgba(255, 255, 255, 0.34)');
-  outerBeam.addColorStop(0.90, 'rgba(255, 255, 255, 0.11)');
+  outerBeam.addColorStop(0.45, 'rgba(255, 255, 255, 0.96)');
+  outerBeam.addColorStop(0.70, 'rgba(255, 255, 255, 0.76)');
+  outerBeam.addColorStop(0.86, 'rgba(255, 255, 255, 0.42)');
+  outerBeam.addColorStop(0.95, 'rgba(255, 255, 255, 0.16)');
   outerBeam.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
   gctx.fillStyle = outerBeam;
   gctx.fillRect(0, 0, 512, 512);

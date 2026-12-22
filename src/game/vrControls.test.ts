@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyDeadzone,
+  computeVrSnapTurnStep,
   computeXrHandPinch,
   createDefaultVrHandState,
   cycleActiveVrHand,
@@ -251,4 +252,73 @@ test('VR hand kinematics clamp 3D offsets, curl fingers on grip, and smooth back
 test('extractStickAxes falls back cleanly to axes[0..1] when xr-standard axes[2..3] are zero', () => {
   assert.equal(applyDeadzone(0.05), 0);
   assert.deepEqual(extractStickAxes([0, -1, 0, 0]), { x: 0, y: -1 });
+});
+
+test('computeVrSnapTurnStep snaps 45deg once per stick deflection and resets near center', () => {
+  const first = computeVrSnapTurnStep(0.8, 0);
+  assert.ok(Math.abs(first.turnDelta - -Math.PI / 4) < 1e-6, 'right stick push snaps -45deg');
+  assert.equal(first.nextSnapDir, 1);
+
+  const held = computeVrSnapTurnStep(0.85, first.nextSnapDir);
+  assert.equal(held.turnDelta, 0, 'holding stick right does not spin continuously in snap mode');
+  assert.equal(held.nextSnapDir, 1);
+
+  const mid = computeVrSnapTurnStep(0.4, held.nextSnapDir);
+  assert.equal(mid.turnDelta, 0);
+  assert.equal(mid.nextSnapDir, 1, 'hysteresis prevents chatter until stick returns below 0.28');
+
+  const released = computeVrSnapTurnStep(0.1, mid.nextSnapDir);
+  assert.equal(released.turnDelta, 0);
+  assert.equal(released.nextSnapDir, 0);
+
+  const leftSnap = computeVrSnapTurnStep(-0.75, released.nextSnapDir);
+  assert.ok(Math.abs(leftSnap.turnDelta - Math.PI / 4) < 1e-6, 'left stick push snaps +45deg');
+  assert.equal(leftSnap.nextSnapDir, -1);
+});
+
+test('XR controllers and Standard Gamepad honor turnMode="snap" edge triggering', () => {
+  const xr1 = mapXrControllersToInput({
+    left: null,
+    right: { handedness: 'right', axes: [0, 0, 0.9, 0], buttons: [] },
+    prevLeftButtons: [],
+    prevRightButtons: [],
+    frameDt: 0.016,
+    hasGunEquipped: false,
+    isKeyHunter: false,
+    freeHandMode: false,
+    allowStickPitch: false,
+    turnMode: 'snap',
+    prevSnapDir: 0,
+  });
+  assert.ok(Math.abs(xr1.turnDelta - -Math.PI / 4) < 1e-6);
+  assert.equal(xr1.nextSnapDir, 1);
+
+  const xr2 = mapXrControllersToInput({
+    left: null,
+    right: { handedness: 'right', axes: [0, 0, 0.9, 0], buttons: [] },
+    prevLeftButtons: xr1.nextLeftButtons,
+    prevRightButtons: xr1.nextRightButtons,
+    frameDt: 0.016,
+    hasGunEquipped: false,
+    isKeyHunter: false,
+    freeHandMode: false,
+    allowStickPitch: false,
+    turnMode: 'snap',
+    prevSnapDir: xr1.nextSnapDir,
+  });
+  assert.equal(xr2.turnDelta, 0);
+
+  const gp = mapStandardGamepadVrToInput({
+    axes: [0, 0, -0.85, 0],
+    buttons: [],
+    prevButtons: [],
+    frameDt: 0.016,
+    hasGunEquipped: false,
+    isKeyHunter: false,
+    freeHandMode: false,
+    turnMode: 'snap',
+    prevSnapDir: 0,
+  });
+  assert.ok(Math.abs(gp.turnDelta - Math.PI / 4) < 1e-6);
+  assert.equal(gp.nextSnapDir, -1);
 });

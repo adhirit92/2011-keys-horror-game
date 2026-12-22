@@ -981,3 +981,52 @@ test('Dual VR hands can independently pick up and carry two props simultaneously
   assert.ok(pickLoot.some((e) => e.type === 'pickup_medkit'));
   assert.equal(p.medkits, 1);
 });
+
+test('Key-Face AI steers around solid obstacles with wall-follow and projects last-seen corners', () => {
+  const sim = createInitialSimulation('playing');
+  const chaser = sim.chasers[0];
+  const p = sim.players[0];
+
+  // Clear open spot in Command Bridge with an intervening static wall box collider
+  sim.boxes.push({
+    id: 'test-obstacle',
+    minX: 4.5,
+    maxX: 5.5,
+    minZ: -2.0,
+    maxZ: 2.0,
+    height: 3.2,
+    kind: 'wall',
+  });
+  p.x = -12.0;
+  p.z = 0;
+  chaser.x = 8.0;
+  chaser.z = 0;
+  chaser.state = 'patrol';
+  chaser.investigateTimer = 4.5;
+  chaser.lastSeenX = 1.5;
+  chaser.lastSeenZ = 0;
+  chaser.stuckTimer = 0;
+  chaser.wallFollowTimer = 0;
+
+  const startDist = Math.hypot(chaser.x - 1.5, chaser.z - 0);
+  for (let i = 0; i < 65; i++) {
+    stepSimulation(sim, neutralInput(), 0.05);
+  }
+  const endDist = Math.hypot(chaser.x - 1.5, chaser.z - 0);
+  assert.ok(
+    endDist < startDist - 1.0,
+    `Expected Key-Face wall-follow steering to navigate past obstacle (${startDist.toFixed(2)} -> ${endDist.toFixed(2)})`,
+  );
+
+  // Corner carry: breaking sight while player moves extends lastSeen ahead along player velocity
+  p.x = -6.0;
+  p.z = 0;
+  chaser.x = -3.9; // within 2.3m sight initially
+  chaser.z = 0;
+  chaser.state = 'chase';
+  stepSimulation(sim, neutralInput({ strafe: -1 }), 0.05); // track velocity
+  p.x = -12.0; // out of sight
+  stepSimulation(sim, neutralInput({ strafe: -1 }), 0.05);
+  assert.equal(chaser.state, 'patrol');
+  assert.ok((chaser.investigateTimer ?? 0) >= 4.5, 'Lost-sight carry should set extended search window');
+});

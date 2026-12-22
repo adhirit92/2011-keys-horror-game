@@ -25,6 +25,10 @@ export type ResolutionScale = 0.5 | 0.75 | 1.0 | 1.5;
 
 export type PlatformMode = 'pc' | 'vr' | 'console' | 'mobile';
 
+export type VrTurnMode = 'smooth' | 'snap';
+
+export type VrReachScale = 0.85 | 1.0 | 1.25;
+
 export interface GameSettings {
   graphicsQuality: GraphicsQuality;
   rayTracing: boolean;
@@ -33,6 +37,11 @@ export interface GameSettings {
   platformMode: PlatformMode;
   touchControls: boolean;
   fov: number;
+  lookSensitivity: number;
+  vrTurnMode: VrTurnMode;
+  vrReachScale: VrReachScale;
+  vrShowRays: boolean;
+  vrVignette: boolean;
   masterVolume: number;
   sfxVolume: number;
   voiceVolume: number;
@@ -351,10 +360,16 @@ export interface ChaserEntity {
   scale: number;
   lastSeenX?: number | null;
   lastSeenZ?: number | null;
+  lastVelX?: number;
+  lastVelZ?: number;
   investigateTimer?: number;
   noiseX?: number | null;
   noiseZ?: number | null;
   noiseTimer?: number;
+  stuckTimer?: number;
+  wallFollowSign?: -1 | 1;
+  wallFollowTimer?: number;
+  chaseMomentum?: number;
   jawOpen?: number;
   headTwitch?: number;
 }

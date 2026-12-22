@@ -87,8 +87,16 @@ import {
   type VrHandPoseState,
 } from './vrControls';
 import { isCoarseTouchDevice } from './mobileControls';
+import {
+  assignNearestChaserLights,
+  computeChaserVisualMode,
+  isWithinCullRadiusSq,
+  snapShadowAnchor,
+  type ChaserVisualMode,
+} from './perf';
 import type {
   ChapterId,
+  DrawerState,
   GamePhase,
   GameSettings,
   HudSnapshot,
@@ -146,6 +154,19 @@ const _rHandWorldVel = new THREE.Vector3();
 const _prevLHandWorld = new THREE.Vector3();
 const _prevRHandWorld = new THREE.Vector3();
 const _rayTargetPos = new THREE.Vector3();
+const _renderSize = new THREE.Vector2();
+const _roomAccentColor = new THREE.Color();
+const _baseBgColor = new THREE.Color(0x02040a);
+const _darkVoidColor = new THREE.Color(0x02040a);
+const _whiteColor = new THREE.Color(0xffffff);
+const _burstColor = new THREE.Color();
+
+function freezeStaticHierarchy(obj: THREE.Object3D): void {
+  obj.traverse((child) => {
+    child.updateMatrix();
+    child.matrixAutoUpdate = false;
+  });
+}
 
 interface ParticleSlot {
   active: boolean;
@@ -271,6 +292,7 @@ interface PlayerRig {
   flashlightLedMat: THREE.MeshStandardMaterial | null;
   flashlightFlare: THREE.Sprite | null;
   viewModelGroup: THREE.Group;
+  viewModelFillLight: THREE.PointLight;
   handFlashlight: THREE.Group;
   handsRig: RealHandsRig;
   weaponMeshes: Record<WeaponKind, THREE.Group>;
@@ -283,6 +305,8 @@ interface PlayerRig {
   leftHandReticle: THREE.Mesh;
   rightHandRay: THREE.Line;
   rightHandReticle: THREE.Mesh;
+  lastFov: number;
+  lastAspect: number;
 }
 
 interface ViewportRect {
@@ -405,12 +429,25 @@ export class GameEngine {
       coreMat: THREE.MeshStandardMaterial;
       brassMats: THREE.MeshStandardMaterial[];
       eyeFlares: THREE.Sprite[];
-      faceLight: THREE.PointLight;
+      faceLight: THREE.PointLight | null;
       baseBrassHex: number;
       trimBrassHex: number;
       baseEmissiveHex: number;
+      lastMode: ChaserVisualMode | null;
     }
   >();
+  private chaserBaseEmissiveById = new Map<string, number>();
+  private chaserLightPool: THREE.PointLight[] = [];
+  private drawerById = new Map<string, DrawerState>();
+  private doorLastLocked = new Map<string, boolean>();
+  private plateLastActivated = new Map<string, boolean>();
+  private switchLastOn = new Map<string, boolean>();
+  private logLastPlayed = new Map<string, boolean>();
+  private taskLastCompleted = new Map<string, boolean>();
+  private lastExitUnlocked: boolean | null = null;
+  private envParticleAccum = 0;
+  private activePeerIdsScratch = new Set<string>();
+  private reusableStepInputs: SimInput[] = [];
   private remotePeerRigs = new Map<string, RemoteAvatarRig>();
   private botAvatars = new Map<number, { group: THREE.Group; crewGroup: THREE.Group; keyGroup: THREE.Group }>();
   private remotePeers: RemotePeerView[] = [];
@@ -453,6 +490,8 @@ export class GameEngine {
   private prevGamepadButtons: boolean[][] = [[], [], [], []];
   private prevXrLeftButtons: boolean[] = [];
   private prevXrRightButtons: boolean[] = [];
+  private prevXrSnapDir: -1 | 0 | 1 = 0;
+  private prevGamepadSnapDir: -1 | 0 | 1 = 0;
   private xrControllers: { group: THREE.Group; handedness: 'left' | 'right' | 'none' }[] = [];
   private vrHandState: VrHandPoseState = createDefaultVrHandState();
   private vrFreeHandMode = false;
@@ -540,9 +579,11 @@ export class GameEngine {
       initialChapter,
       this.selectedOptions,
     );
+    this.rebuildSimIndexes();
     document.body.dataset.state = initialPhase;
 
     this.buildScene(width, height);
+    this.syncPlayerRigLightActivity();
     this.bindEvents();
     this.syncThreeScene(0, 1.0);
 
@@ -579,7 +620,12 @@ export class GameEngine {
       resolutionScale: 1.0,
       platformMode: touchDetected ? 'mobile' : 'pc',
       touchControls: touchDetected,
-      fov: 72,
+      fov: 85,
+      lookSensitivity: 1.0,
+      vrTurnMode: 'smooth',
+      vrReachScale: 1.0,
+      vrShowRays: true,
+      vrVignette: true,
       masterVolume: 0.85,
       sfxVolume: 0.9,
       voiceVolume: 0.9,
@@ -606,7 +652,15 @@ export class GameEngine {
           typeof parsed.touchControls === 'boolean'
             ? parsed.touchControls
             : platformMode === 'mobile' || touchDetected,
-        fov: typeof parsed.fov === 'number' && parsed.fov >= 60 && parsed.fov <= 105 ? parsed.fov : 72,
+        fov: typeof parsed.fov === 'number' && parsed.fov >= 65 && parsed.fov <= 115 ? parsed.fov : 85,
+        lookSensitivity:
+          typeof parsed.lookSensitivity === 'number' && Number.isFinite(parsed.lookSensitivity)
+            ? Math.max(0.25, Math.min(2.5, Math.round(parsed.lookSensitivity * 20) / 20))
+            : 1.0,
+        vrTurnMode: parsed.vrTurnMode === 'snap' ? 'snap' : 'smooth',
+        vrReachScale: parsed.vrReachScale === 0.85 || parsed.vrReachScale === 1.25 ? parsed.vrReachScale : 1.0,
+        vrShowRays: typeof parsed.vrShowRays === 'boolean' ? parsed.vrShowRays : true,
+        vrVignette: typeof parsed.vrVignette === 'boolean' ? parsed.vrVignette : true,
         masterVolume: typeof parsed.masterVolume === 'number' ? Math.max(0, Math.min(1, parsed.masterVolume)) : defaults.masterVolume,
         sfxVolume: typeof parsed.sfxVolume === 'number' ? Math.max(0, Math.min(1, parsed.sfxVolume)) : defaults.sfxVolume,
         voiceVolume: typeof parsed.voiceVolume === 'number' ? Math.max(0, Math.min(1, parsed.voiceVolume)) : defaults.voiceVolume,
@@ -621,7 +675,7 @@ export class GameEngine {
     this.composer = new EffectComposer(this.renderer);
     this.renderPass = new RenderPass(this.scene, this.playerRigs[0].camera);
     this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(width, height),
+      new THREE.Vector2(Math.max(1, width >> 1), Math.max(1, height >> 1)),
       0.24,
       0.44,
       1.28,
@@ -702,7 +756,7 @@ export class GameEngine {
       this.composer.setSize(width, height);
     }
     if (this.bloomPass) {
-      this.bloomPass.setSize(width, height);
+      this.bloomPass.setSize(Math.max(1, width >> 1), Math.max(1, height >> 1));
       this.bloomPass.enabled = this.settings.graphicsQuality === 'high';
     }
 
@@ -790,6 +844,18 @@ export class GameEngine {
     } else {
       this.pendingGrab[0] = true;
     }
+  }
+
+  public recenterVrHands(): void {
+    const fresh = createDefaultVrHandState();
+    this.vrHandState = {
+      ...fresh,
+      freeHandMode: this.vrFreeHandMode,
+      activeHand: this.vrHandState.activeHand,
+    };
+    this.clearHandDeltas();
+    this.hasPrevWorldHands = false;
+    this.hasLastPointer = false;
   }
 
   public toggleVrFreeHandMode(force?: boolean): boolean {
@@ -912,14 +978,14 @@ export class GameEngine {
     const torchAimDir = torchAimTarget.clone().sub(torchLensTip).normalize();
     const torchQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, -1), torchAimDir);
 
-    // Pure-white wide tactical beam with smooth edge & distance falloff (no color distortion or close-wall artifacts)
-    const flashlightSpot = new THREE.SpotLight(0xffffff, 9.5, 56, Math.PI / 2.8, 0.96, 1.55);
+    // Bright pure-white wide tactical beam with crisp hotspot, deep corridor reach, and smooth edge falloff
+    const flashlightSpot = new THREE.SpotLight(0xffffff, 32, 72, Math.PI / 2.65, 0.78, 1.08);
     flashlightSpot.map = this.textures.flashlightCookie;
     flashlightSpot.position.copy(torchLensTip);
     if (!this.isSoftwareGl && index === 0) {
       flashlightSpot.shadow.mapSize.set(1024, 1024);
       flashlightSpot.shadow.camera.near = 0.25;
-      flashlightSpot.shadow.camera.far = 50;
+      flashlightSpot.shadow.camera.far = 65;
       flashlightSpot.shadow.bias = -0.0005;
       flashlightSpot.shadow.normalBias = 0.02;
     }
@@ -1086,6 +1152,7 @@ export class GameEngine {
       flashlightLedMat,
       flashlightFlare,
       viewModelGroup,
+      viewModelFillLight,
       handFlashlight,
       handsRig,
       weaponMeshes,
@@ -1098,6 +1165,8 @@ export class GameEngine {
       leftHandReticle: leftPointer.ret,
       rightHandRay: rightPointer.ray,
       rightHandReticle: rightPointer.ret,
+      lastFov: 70,
+      lastAspect: aspect,
     };
   }
 
@@ -1115,15 +1184,18 @@ export class GameEngine {
     this.roomDirLight.position.set(24, 34, -20);
     if (!this.isSoftwareGl) {
       this.roomDirLight.castShadow = true;
-      this.roomDirLight.shadow.mapSize.set(2048, 2048);
-      this.roomDirLight.shadow.camera.left = -182;
-      this.roomDirLight.shadow.camera.right = 182;
-      this.roomDirLight.shadow.camera.top = 142;
-      this.roomDirLight.shadow.camera.bottom = -142;
+      this.roomDirLight.shadow.mapSize.set(1024, 1024);
+      this.roomDirLight.shadow.camera.left = -56;
+      this.roomDirLight.shadow.camera.right = 56;
+      this.roomDirLight.shadow.camera.top = 56;
+      this.roomDirLight.shadow.camera.bottom = -56;
+      this.roomDirLight.shadow.camera.near = 2;
+      this.roomDirLight.shadow.camera.far = 110;
       this.roomDirLight.shadow.bias = -0.0004;
       this.roomDirLight.shadow.normalBias = 0.02;
     }
     this.scene.add(this.roomDirLight);
+    this.scene.add(this.roomDirLight.target);
 
     // 2. Starship Matte-Satin Industrial Deck Floor & Vaulted Hull Ceiling
     const floorGeo = new THREE.PlaneGeometry(ROOM_HALF_W * 2 + 2, ROOM_HALF_D * 2 + 2);
@@ -1143,6 +1215,7 @@ export class GameEngine {
     const floor = new THREE.Mesh(floorGeo, floorMat);
     floor.rotation.x = -Math.PI / 2;
     floor.receiveShadow = true;
+    freezeStaticHierarchy(floor);
     this.scene.add(floor);
 
     const ceilMat = new THREE.MeshStandardMaterial({
@@ -1157,6 +1230,7 @@ export class GameEngine {
     const ceiling = new THREE.Mesh(floorGeo, ceilMat);
     ceiling.rotation.x = Math.PI / 2;
     ceiling.position.y = WALL_HEIGHT;
+    freezeStaticHierarchy(ceiling);
     this.scene.add(ceiling);
 
     // Command Bridge Overhead Space Observation Skylights (looking up at Nebula & Jupiter!)
@@ -1179,6 +1253,7 @@ export class GameEngine {
         bar.position.z = mz;
         skyGroup.add(bar);
       }
+      freezeStaticHierarchy(skyGroup);
       this.scene.add(skyGroup);
     }
 
@@ -1203,9 +1278,11 @@ export class GameEngine {
       ribMesh.setMatrixAt(i, _mat4);
     }
     ribMesh.instanceMatrix.needsUpdate = true;
+    ribMesh.computeBoundingSphere();
+    freezeStaticHierarchy(ribMesh);
     this.scene.add(ribMesh);
 
-    // Flush recessed ceiling LED coffers (zero hanging volumetric cone meshes)
+    // Flush recessed ceiling LED coffers (Instanced: 98 meshes collapsed into 2 draw calls)
     this.ceilingEmissiveMat = new THREE.MeshStandardMaterial({
       color: 0x94a3b8,
       emissive: 0x38bdf8,
@@ -1219,17 +1296,40 @@ export class GameEngine {
     });
     const panelXs = [-144, -96, -48, 0, 48, 96, 144];
     const panelZs = [-112, -74, -36, 0, 36, 74, 112];
+    const totalPanels = panelXs.length * panelZs.length;
+    const cofferInst = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(6.3, 0.16, 1.48),
+      cofferFrameMat,
+      totalPanels,
+    );
+    const panelInst = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(5.6, 0.12, 0.96),
+      this.ceilingEmissiveMat,
+      totalPanels,
+    );
+    let cIdx = 0;
+    _quat.identity();
+    _scale.set(1, 1, 1);
     for (const px of panelXs) {
       for (const pz of panelZs) {
-        const coffer = new THREE.Mesh(new THREE.BoxGeometry(6.3, 0.16, 1.48), cofferFrameMat);
-        coffer.position.set(px, WALL_HEIGHT - 0.08, pz);
-        this.scene.add(coffer);
+        _vec3.set(px, WALL_HEIGHT - 0.08, pz);
+        _mat4.compose(_vec3, _quat, _scale);
+        cofferInst.setMatrixAt(cIdx, _mat4);
 
-        const panel = new THREE.Mesh(new THREE.BoxGeometry(5.6, 0.12, 0.96), this.ceilingEmissiveMat);
-        panel.position.set(px, WALL_HEIGHT - 0.12, pz);
-        this.scene.add(panel);
+        _vec3.set(px, WALL_HEIGHT - 0.12, pz);
+        _mat4.compose(_vec3, _quat, _scale);
+        panelInst.setMatrixAt(cIdx, _mat4);
+        cIdx += 1;
       }
     }
+    cofferInst.instanceMatrix.needsUpdate = true;
+    panelInst.instanceMatrix.needsUpdate = true;
+    cofferInst.computeBoundingSphere();
+    panelInst.computeBoundingSphere();
+    freezeStaticHierarchy(cofferInst);
+    freezeStaticHierarchy(panelInst);
+    this.scene.add(cofferInst);
+    this.scene.add(panelInst);
 
     // Atmospheric Floating Dust Motes + Subtle Coolant Mist across 360m x 280m Starship Deck
     const dustCount = 680;
@@ -1331,10 +1431,12 @@ export class GameEngine {
       mesh.position.set((box.minX + box.maxX) * 0.5, box.height * 0.5, (box.minZ + box.maxZ) * 0.5);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
+      freezeStaticHierarchy(mesh);
       this.scene.add(mesh);
 
       const trim = new THREE.Mesh(new THREE.BoxGeometry(w + 0.08, 0.18, d + 0.08), skirtMat);
       trim.position.set(mesh.position.x, 0.09, mesh.position.z);
+      freezeStaticHierarchy(trim);
       this.scene.add(trim);
     }
 
@@ -1359,6 +1461,7 @@ export class GameEngine {
       const win = buildStarfieldWindowModel(this.textures.starfieldAlbedo);
       win.position.set(wp.x, 3.1, wp.z);
       win.rotation.y = wp.rotY;
+      freezeStaticHierarchy(win);
       this.scene.add(win);
     }
 
@@ -1389,6 +1492,7 @@ export class GameEngine {
         this.textures.hazardAlbedo,
         this.textures.contactShadow,
       );
+      freezeStaticHierarchy(rig.group);
       this.scene.add(rig.group);
       this.hidingRigs.set(spot.id, rig);
     }
@@ -1534,6 +1638,7 @@ export class GameEngine {
       shadowDisc.position.y = 0.015;
       colGroup.add(shadowDisc);
 
+      freezeStaticHierarchy(colGroup);
       this.scene.add(colGroup);
     }
 
@@ -1643,6 +1748,7 @@ export class GameEngine {
         this.textures.brassBump,
         this.textures.brassRoughness,
         this.textures.eyeGlowSprite,
+        false,
       );
       rig.group.position.set(chaser.x, 0, chaser.z);
       rig.group.rotation.y = chaser.yaw;
@@ -1654,12 +1760,21 @@ export class GameEngine {
         chaser.archetype === 'stalker' ? 0x9b742c : chaser.archetype === 'charger' ? 0x8a5d22 : 0x86703d;
       const baseEmissiveHex =
         chaser.archetype === 'stalker' ? 0xf59e0b : chaser.archetype === 'charger' ? 0xef4444 : 0xeab308;
+      this.chaserBaseEmissiveById.set(chaser.id, baseEmissiveHex);
       this.chaserRigs.set(chaser.id, {
         ...rig,
         baseBrassHex,
         trimBrassHex,
         baseEmissiveHex,
+        lastMode: null,
       });
+    }
+
+    // Fixed 4-light pool for nearest Giant Key-Faces (avoids 22+ shader point-lights & zero runtime shader recompiles)
+    for (let li = 0; li < 4; li++) {
+      const pl = new THREE.PointLight(0xf59e0b, 0, 14, 1.8);
+      this.scene.add(pl);
+      this.chaserLightPool.push(pl);
     }
 
     this.jumpscareSpot = new THREE.PointLight(0xff1e1e, 0, 14, 1.5);
@@ -1762,7 +1877,7 @@ export class GameEngine {
   }
 
   private spawnBurst(x: number, y: number, z: number, color: number, count: number): void {
-    const col = new THREE.Color(color);
+    _burstColor.setHex(color);
     for (let i = 0; i < count; i++) {
       const slot = this.particles[this.particleCursor];
       this.particleCursor = (this.particleCursor + 1) % PARTICLE_COUNT;
@@ -1778,7 +1893,7 @@ export class GameEngine {
       slot.life = 0;
       slot.maxLife = 0.28 + Math.random() * 0.25;
       slot.color = color;
-      this.particleMesh.setColorAt(this.particleCursor === 0 ? PARTICLE_COUNT - 1 : this.particleCursor - 1, col);
+      this.particleMesh.setColorAt(this.particleCursor === 0 ? PARTICLE_COUNT - 1 : this.particleCursor - 1, _burstColor);
     }
     if (this.particleMesh.instanceColor) {
       this.particleMesh.instanceColor.needsUpdate = true;
@@ -2109,7 +2224,7 @@ export class GameEngine {
 
   private onMouseMove = (e: MouseEvent): void => {
     if (this.sim.phase !== 'playing' || this.sim.activeTaskId) return;
-    const sensitivity = 0.0026;
+    const sensitivity = 0.0026 * this.settings.lookSensitivity;
     const isLocked = document.pointerLockElement === this.renderer.domElement;
 
     const routeMouseHandDelta = (dx: number, dy: number, altLeftOnly: boolean) => {
@@ -2441,8 +2556,9 @@ export class GameEngine {
   }
 
   public addTouchLookDelta(turnDelta: number, pitchDelta: number): void {
-    this.accumTurnDelta += turnDelta;
-    this.accumPitchDelta += pitchDelta;
+    const sens = this.settings.lookSensitivity;
+    this.accumTurnDelta += turnDelta * sens;
+    this.accumPitchDelta += pitchDelta * sens;
   }
 
   public triggerPrimaryAction(playerIdx = 0): void {
@@ -2537,6 +2653,34 @@ export class GameEngine {
     this.emitHud(false);
   }
 
+  private rebuildSimIndexes(): void {
+    this.drawerById.clear();
+    for (const d of this.sim.drawers) {
+      this.drawerById.set(d.id, d);
+    }
+    this.doorLastLocked.clear();
+    this.plateLastActivated.clear();
+    this.switchLastOn.clear();
+    this.logLastPlayed.clear();
+    this.taskLastCompleted.clear();
+    this.lastExitUnlocked = null;
+    this.chaserRigs.forEach((rig) => {
+      rig.lastMode = null;
+    });
+  }
+
+  private syncPlayerRigLightActivity(): void {
+    const split = this.sim.localSplitCount;
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      const rig = this.playerRigs[i];
+      if (!rig) continue;
+      const active = i < split;
+      rig.flashlightSpot.visible = active;
+      rig.viewModelFillLight.visible = active;
+      rig.muzzleLight.visible = active;
+    }
+  }
+
   private resetSimulation(
     phase: GamePhase,
     playerCount: PlayerCount,
@@ -2545,14 +2689,18 @@ export class GameEngine {
   ): void {
     this.audio.stopClips();
     this.sim = createInitialSimulation(phase, playerCount, chapter, options);
+    this.rebuildSimIndexes();
+    this.syncPlayerRigLightActivity();
     this.prevTaskModalOpen = false;
     this.keys.clear();
     for (let i = 0; i < MAX_PLAYERS; i++) {
       this.pendingInteract[i] = false;
       this.pendingShoot[i] = false;
       this.pendingGrab[i] = false;
+      this.pendingLeftGrab[i] = false;
       this.pendingRedHand[i] = false;
       this.pendingReloadBattery[i] = false;
+      this.pendingUseMedkit[i] = false;
       this.pendingToggleFlashlight[i] = false;
       this.pendingSneakToggle[i] = false;
       this.pendingEquipSlot[i] = null;
@@ -2614,6 +2762,7 @@ export class GameEngine {
           turnDelta =
             ((this.keys.has('ArrowLeft') ? 1 : 0) - (this.keys.has('ArrowRight') ? 1 : 0)) *
               2.1 *
+              this.settings.lookSensitivity *
               frameDt +
             this.accumTurnDelta;
           pitchDelta = this.accumPitchDelta;
@@ -2622,7 +2771,10 @@ export class GameEngine {
           strafe = (this.keys.has('KeyD') ? 1 : 0) - (this.keys.has('KeyA') ? 1 : 0);
           sprintHeld = this.keys.has('ShiftLeft');
           turnDelta =
-            ((this.keys.has('KeyQ') ? 1 : 0) - (this.keys.has('KeyR') ? 1 : 0)) * 2.1 * frameDt +
+            ((this.keys.has('KeyQ') ? 1 : 0) - (this.keys.has('KeyR') ? 1 : 0)) *
+              2.1 *
+              this.settings.lookSensitivity *
+              frameDt +
             this.accumTurnDelta;
           pitchDelta = this.accumPitchDelta;
         }
@@ -2766,11 +2918,15 @@ export class GameEngine {
             isKeyHunter: Boolean(p0?.isKeyHunter),
             freeHandMode: this.vrFreeHandMode,
             allowStickPitch: false,
+            turnMode: this.settings.vrTurnMode,
+            prevSnapDir: this.prevXrSnapDir,
           });
+          this.prevXrSnapDir = xrInput.nextSnapDir;
           forward = Math.max(-1, Math.min(1, forward + xrInput.forward));
           strafe = Math.max(-1, Math.min(1, strafe + xrInput.strafe));
-          turnDelta += xrInput.turnDelta;
-          pitchDelta += xrInput.pitchDelta;
+          const vrTurnScale = this.settings.vrTurnMode === 'smooth' ? this.settings.lookSensitivity : 1;
+          turnDelta += xrInput.turnDelta * vrTurnScale;
+          pitchDelta += xrInput.pitchDelta * this.settings.lookSensitivity;
           if (xrInput.sprintHeld) sprintHeld = true;
           if (xrInput.sneakHeld) sneakHeld = true;
           if (xrInput.sneakTogglePressed) this.pendingSneakToggle[0] = true;
@@ -2811,11 +2967,15 @@ export class GameEngine {
             hasGunEquipped: Boolean(pl && pl.hasGun && pl.activeSlot >= 2),
             isKeyHunter: Boolean(pl?.isKeyHunter),
             freeHandMode: this.vrFreeHandMode,
+            turnMode: this.settings.vrTurnMode,
+            prevSnapDir: this.prevGamepadSnapDir,
           });
+          this.prevGamepadSnapDir = vrPad.nextSnapDir;
           strafe = Math.max(-1, Math.min(1, strafe + vrPad.strafe));
           forward = Math.max(-1, Math.min(1, forward + vrPad.forward));
-          turnDelta += vrPad.turnDelta;
-          pitchDelta += vrPad.pitchDelta;
+          const vrTurnScale = this.settings.vrTurnMode === 'smooth' ? this.settings.lookSensitivity : 1;
+          turnDelta += vrPad.turnDelta * vrTurnScale;
+          pitchDelta += vrPad.pitchDelta * this.settings.lookSensitivity;
           if (vrPad.sprintHeld) sprintHeld = true;
           if (vrPad.sneakHeld) sneakHeld = true;
           if (vrPad.sneakTogglePressed) this.pendingSneakToggle[0] = true;
@@ -2858,9 +3018,10 @@ export class GameEngine {
 
           strafe = Math.max(-1, Math.min(1, strafe + ax0));
           forward = Math.max(-1, Math.min(1, forward - ax1));
-          const lookMult = this.settings.platformMode === 'console' ? 2.65 : 2.3;
+          const lookMult =
+            (this.settings.platformMode === 'console' ? 2.65 : 2.3) * this.settings.lookSensitivity;
           turnDelta -= ax2 * lookMult * frameDt;
-          pitchDelta -= ax3 * 1.65 * frameDt;
+          pitchDelta -= ax3 * 1.65 * this.settings.lookSensitivity * frameDt;
 
           const prev = this.prevGamepadButtons[i] || [];
           const pressed = (idx: number) => Boolean(gp.buttons[idx]?.pressed);
@@ -2997,11 +3158,12 @@ export class GameEngine {
             _vrCamQuat.multiply(_vrQuat);
             _lHandWorldDir.copy(_negZ).applyQuaternion(_vrCamQuat).normalize();
           } else {
+            const reachScale = this.settings.vrReachScale;
             rig.camera.position.set(pl0.x, pl0.y, pl0.z);
             rig.camera.rotation.set(pl0.pitch, pl0.yaw, 0, 'YXZ');
             rig.camera.updateMatrixWorld();
             _lHandWorldPos
-              .set(-0.235 + lx * 0.72, -0.21 + ly * 0.68, -0.44 - lz * 0.85)
+              .set(-0.235 + lx * 0.72 * reachScale, -0.21 + ly * 0.68 * reachScale, -0.44 - lz * 0.85 * reachScale)
               .applyMatrix4(rig.camera.matrixWorld);
             _lHandWorldDir
               .set(lx * 0.9, ly * 0.8, -1)
@@ -3029,8 +3191,9 @@ export class GameEngine {
             _vrCamQuat.multiply(_vrQuat);
             _rHandWorldDir.copy(_negZ).applyQuaternion(_vrCamQuat).normalize();
           } else {
+            const reachScale = this.settings.vrReachScale;
             _rHandWorldPos
-              .set(0.255 + rx * 0.72, -0.21 + ry * 0.68, -0.44 - rz * 0.85)
+              .set(0.255 + rx * 0.72 * reachScale, -0.21 + ry * 0.68 * reachScale, -0.44 - rz * 0.85 * reachScale)
               .applyMatrix4(rig.camera.matrixWorld);
             _rHandWorldDir
               .set(rx * 0.9, ry * 0.8, -1)
@@ -3144,42 +3307,77 @@ export class GameEngine {
 
     if (this.sim.phase === 'playing') {
       const gathered = this.gatherPlayerInputs(frameDt);
-      const substeps = Math.max(1, Math.ceil(frameDt / 0.04));
+      const substeps = Math.min(3, Math.max(1, Math.ceil(frameDt / 0.045)));
       const subDt = frameDt / substeps;
       const allEvents: SimEvent[] = [];
 
+      while (this.reusableStepInputs.length < gathered.length) {
+        this.reusableStepInputs.push({
+          forward: 0,
+          strafe: 0,
+          turnDelta: 0,
+          pitchDelta: 0,
+          sprintHeld: false,
+          sneakHeld: false,
+          sneakTogglePressed: false,
+          interactPressed: false,
+          shootPressed: false,
+          grabPressed: false,
+          leftGrabPressed: false,
+          leftGrabReleased: false,
+          rightGrabReleased: false,
+          redHandPressed: false,
+          leftHandPos: null,
+          rightHandPos: null,
+          leftHandDir: null,
+          rightHandDir: null,
+          leftHandVel: null,
+          rightHandVel: null,
+          reloadBatteryPressed: false,
+          useMedkitPressed: false,
+          toggleLightsPressed: false,
+          lightsOnShortcut: false,
+          lightsOffShortcut: false,
+          toggleFlashlightPressed: false,
+          equipSlot: null,
+        });
+      }
+      this.reusableStepInputs.length = gathered.length;
+
       for (let s = 0; s < substeps; s++) {
         const isFirst = s === 0;
-        const stepInputs: SimInput[] = gathered.map((g) => ({
-          forward: g.forward,
-          strafe: g.strafe,
-          turnDelta: isFirst ? g.turnDelta : 0,
-          pitchDelta: isFirst ? g.pitchDelta : 0,
-          sprintHeld: g.sprintHeld,
-          sneakHeld: g.sneakHeld,
-          sneakTogglePressed: isFirst ? g.sneakTogglePressed : false,
-          interactPressed: isFirst ? g.interactPressed : false,
-          shootPressed: isFirst ? g.shootPressed : false,
-          grabPressed: isFirst ? g.grabPressed : false,
-          leftGrabPressed: isFirst ? g.leftGrabPressed : false,
-          leftGrabReleased: isFirst ? g.leftGrabReleased : false,
-          rightGrabReleased: isFirst ? g.rightGrabReleased : false,
-          redHandPressed: isFirst ? g.redHandPressed : false,
-          leftHandPos: g.leftHandPos,
-          rightHandPos: g.rightHandPos,
-          leftHandDir: g.leftHandDir,
-          rightHandDir: g.rightHandDir,
-          leftHandVel: isFirst ? g.leftHandVel : null,
-          rightHandVel: isFirst ? g.rightHandVel : null,
-          reloadBatteryPressed: isFirst ? g.reloadBatteryPressed : false,
-          useMedkitPressed: isFirst ? g.useMedkitPressed : false,
-          toggleLightsPressed: isFirst ? g.toggleLightsPressed : false,
-          lightsOnShortcut: isFirst ? g.lightsOnShortcut : false,
-          lightsOffShortcut: isFirst ? g.lightsOffShortcut : false,
-          toggleFlashlightPressed: isFirst ? g.toggleFlashlightPressed : false,
-          equipSlot: isFirst ? g.equipSlot : null,
-        }));
-        const events = stepSimulationMulti(this.sim, stepInputs, subDt);
+        for (let gi = 0; gi < gathered.length; gi++) {
+          const g = gathered[gi];
+          const dst = this.reusableStepInputs[gi];
+          dst.forward = g.forward;
+          dst.strafe = g.strafe;
+          dst.turnDelta = isFirst ? g.turnDelta : 0;
+          dst.pitchDelta = isFirst ? g.pitchDelta : 0;
+          dst.sprintHeld = g.sprintHeld;
+          dst.sneakHeld = g.sneakHeld;
+          dst.sneakTogglePressed = isFirst && g.sneakTogglePressed;
+          dst.interactPressed = isFirst && g.interactPressed;
+          dst.shootPressed = isFirst && g.shootPressed;
+          dst.grabPressed = isFirst && g.grabPressed;
+          dst.leftGrabPressed = isFirst && g.leftGrabPressed;
+          dst.leftGrabReleased = isFirst && g.leftGrabReleased;
+          dst.rightGrabReleased = isFirst && g.rightGrabReleased;
+          dst.redHandPressed = isFirst && g.redHandPressed;
+          dst.leftHandPos = g.leftHandPos;
+          dst.rightHandPos = g.rightHandPos;
+          dst.leftHandDir = g.leftHandDir;
+          dst.rightHandDir = g.rightHandDir;
+          dst.leftHandVel = isFirst ? g.leftHandVel : null;
+          dst.rightHandVel = isFirst ? g.rightHandVel : null;
+          dst.reloadBatteryPressed = isFirst && g.reloadBatteryPressed;
+          dst.useMedkitPressed = isFirst && g.useMedkitPressed;
+          dst.toggleLightsPressed = isFirst && g.toggleLightsPressed;
+          dst.lightsOnShortcut = isFirst && g.lightsOnShortcut;
+          dst.lightsOffShortcut = isFirst && g.lightsOffShortcut;
+          dst.toggleFlashlightPressed = isFirst && g.toggleFlashlightPressed;
+          dst.equipSlot = isFirst ? g.equipSlot : null;
+        }
+        const events = stepSimulationMulti(this.sim, this.reusableStepInputs, subDt);
         if (events.length > 0) allEvents.push(...events);
       }
 
@@ -3263,7 +3461,7 @@ export class GameEngine {
     this.syncThreeScene(now * 0.001, frameDt);
     this.renderFrame();
 
-    if (now - this.lastHudEmit > 85) {
+    if (this.sim.phase !== 'title' && this.sim.phase !== 'paused' && now - this.lastHudEmit > 100) {
       this.emitHud(false);
       this.lastHudEmit = now;
     }
@@ -3272,10 +3470,9 @@ export class GameEngine {
   };
 
   private renderFrame(): void {
-    const size = new THREE.Vector2();
-    this.renderer.getSize(size);
-    const width = Math.max(size.x, 1);
-    const height = Math.max(size.y, 1);
+    this.renderer.getSize(_renderSize);
+    const width = Math.max(_renderSize.x, 1);
+    const height = Math.max(_renderSize.y, 1);
 
     if (
       this.sim.phase === 'title' ||
@@ -3296,9 +3493,15 @@ export class GameEngine {
           this.sim.phase !== 'intro_cutscene';
       }
 
-      const cam = this.playerRigs[0].camera;
-      cam.aspect = width / height;
-      cam.updateProjectionMatrix();
+      const rig0 = this.playerRigs[0];
+      const cam = rig0.camera;
+      const nextAspect = width / height;
+      if (Math.abs(cam.fov - rig0.lastFov) > 0.02 || Math.abs(nextAspect - rig0.lastAspect) > 0.001) {
+        cam.aspect = nextAspect;
+        cam.updateProjectionMatrix();
+        rig0.lastFov = cam.fov;
+        rig0.lastAspect = nextAspect;
+      }
 
       // Ray-Tracing dynamic CubeCamera environment probe + bounce GI when enabled on hardware GPU
       if (
@@ -3309,7 +3512,7 @@ export class GameEngine {
         this.cubeRt
       ) {
         this.rtProbeFrame += 1;
-        if (this.rtProbeFrame % 6 === 0) {
+        if (this.rtProbeFrame % 12 === 0) {
           this.cubeCamera.position.set(cam.position.x, Math.max(1.2, cam.position.y), cam.position.z);
           this.rtReflectors.forEach((r) => { r.visible = false; });
           this.playerRigs[0].viewModelGroup.visible = false;
@@ -3356,9 +3559,15 @@ export class GameEngine {
         rig.viewModelGroup.visible = j === i;
       }
 
-      const cam = this.playerRigs[i].camera;
-      cam.aspect = Math.max(0.2, rect.w / rect.h);
-      cam.updateProjectionMatrix();
+      const rig = this.playerRigs[i];
+      const cam = rig.camera;
+      const nextAspect = Math.max(0.2, rect.w / rect.h);
+      if (Math.abs(cam.fov - rig.lastFov) > 0.02 || Math.abs(nextAspect - rig.lastAspect) > 0.001) {
+        cam.aspect = nextAspect;
+        cam.updateProjectionMatrix();
+        rig.lastFov = cam.fov;
+        rig.lastAspect = nextAspect;
+      }
       this.renderer.setViewport(rect.x, rect.y, rect.w, rect.h);
       this.renderer.setScissor(rect.x, rect.y, rect.w, rect.h);
       this.renderer.render(this.scene, cam);
@@ -3390,7 +3599,7 @@ export class GameEngine {
       const ship = this.spaceshipRig.group;
       const cam = this.playerRigs[0].camera;
       cam.up.set(0, 1, 0);
-      cam.fov = 70;
+      cam.fov = 76;
 
       // Jupiter-orbit amber atmosphere tint for opening arrival
       const pMat = this.earthLandingRig.planet.material as THREE.MeshStandardMaterial;
@@ -3439,7 +3648,7 @@ export class GameEngine {
       const ship = this.spaceshipRig.group;
       const cam = this.playerRigs[0].camera;
       cam.up.set(0, 1, 0);
-      cam.fov = 70;
+      cam.fov = 76;
 
       this.earthLandingRig.planet.rotation.y = t * 0.14;
 
@@ -3515,11 +3724,11 @@ export class GameEngine {
     const lightsTarget = sim.roomLightsOn ? 1 : 0;
 
     // Consistent pitch-dark horror atmosphere across the whole ship; [L] supplies restrained dim emergency fill
-    const roomAccent = new THREE.Color(currentRoom.accentColor);
-    const baseBg = new THREE.Color(0x02040a).lerp(roomAccent, 0.025);
-    (this.scene.background as THREE.Color).copy(baseBg);
-    this.shipFog.color.copy(baseBg);
-    this.hemiLight.color.setHex(lightsTarget ? 0x94a3b8 : 0x475569).lerp(roomAccent, 0.15);
+    _roomAccentColor.set(currentRoom.accentColor);
+    _baseBgColor.copy(_darkVoidColor).lerp(_roomAccentColor, 0.025);
+    (this.scene.background as THREE.Color).copy(_baseBgColor);
+    this.shipFog.color.copy(_baseBgColor);
+    this.hemiLight.color.setHex(lightsTarget ? 0x94a3b8 : 0x475569).lerp(_roomAccentColor, 0.15);
 
     const isHighFx = this.settings.graphicsQuality === 'high' && !this.isSoftwareGl;
     const targetEnv = lightsTarget ? (isHighFx ? 0.16 : 0.13) : isTitle ? 0.095 : isHighFx ? 0.052 : 0.032;
@@ -3534,6 +3743,13 @@ export class GameEngine {
     const shadowsEnabled = isHighFx;
     if (shadowsEnabled) {
       this.roomDirLight.castShadow = Boolean(lightsTarget || isTitle);
+      if (this.roomDirLight.castShadow) {
+        const sx = snapShadowAnchor(p1x, 12);
+        const sz = snapShadowAnchor(p1z, 12);
+        this.roomDirLight.target.position.set(sx, 0, sz);
+        this.roomDirLight.target.updateMatrixWorld();
+        this.roomDirLight.position.set(sx + 16, 48, sz + 12);
+      }
     } else {
       this.roomDirLight.castShadow = false;
     }
@@ -3543,7 +3759,7 @@ export class GameEngine {
       this.rtBounceLight.visible = rtOn;
       if (rtOn) {
         this.rtBounceLight.position.set(p1x, 2.2, p1z);
-        this.rtBounceLight.color.set(currentRoom.accentColor).lerp(new THREE.Color(0xffffff), 0.55);
+        this.rtBounceLight.color.set(currentRoom.accentColor).lerp(_whiteColor, 0.55);
         this.rtBounceLight.intensity = sim.players[0]?.flashlightOn ? 1.45 : 0.65;
       }
     }
@@ -3559,34 +3775,38 @@ export class GameEngine {
       this.gradePass.uniforms.uDanger.value = curDanger + (targetDanger - curDanger) * (1 - Math.exp(-9 * dt));
     }
 
-    if (this.dustPoints && this.dustBasePos && this.dustPoints.visible) {
-      const posAttr = this.dustPoints.geometry.attributes.position as THREE.BufferAttribute;
-      const arr = posAttr.array as Float32Array;
-      for (let di = 0; di < arr.length; di += 3) {
-        const bx = this.dustBasePos[di];
-        const by = this.dustBasePos[di + 1];
-        const bz = this.dustBasePos[di + 2];
-        const phase = di * 0.13;
-        arr[di] = bx + Math.sin(tSec * 0.35 + phase) * 0.45;
-        arr[di + 1] = by + Math.cos(tSec * 0.42 + phase) * 0.25;
-        arr[di + 2] = bz + Math.sin(tSec * 0.28 + phase * 1.4) * 0.45;
+    this.envParticleAccum += dt;
+    if (this.envParticleAccum >= 0.042) {
+      this.envParticleAccum = 0;
+      if (this.dustPoints && this.dustBasePos && this.dustPoints.visible) {
+        const posAttr = this.dustPoints.geometry.attributes.position as THREE.BufferAttribute;
+        const arr = posAttr.array as Float32Array;
+        for (let di = 0; di < arr.length; di += 3) {
+          const bx = this.dustBasePos[di];
+          const by = this.dustBasePos[di + 1];
+          const bz = this.dustBasePos[di + 2];
+          const phase = di * 0.13;
+          arr[di] = bx + Math.sin(tSec * 0.35 + phase) * 0.45;
+          arr[di + 1] = by + Math.cos(tSec * 0.42 + phase) * 0.25;
+          arr[di + 2] = bz + Math.sin(tSec * 0.28 + phase * 1.4) * 0.45;
+        }
+        posAttr.needsUpdate = true;
       }
-      posAttr.needsUpdate = true;
-    }
 
-    if (this.steamPoints && this.steamBasePos && this.steamPoints.visible) {
-      const posAttr = this.steamPoints.geometry.attributes.position as THREE.BufferAttribute;
-      const arr = posAttr.array as Float32Array;
-      for (let si = 0; si < arr.length; si += 3) {
-        const bx = this.steamBasePos[si];
-        const by = this.steamBasePos[si + 1];
-        const bz = this.steamBasePos[si + 2];
-        const cycle = ((tSec * 0.55 + (si * 0.19)) % 3.6);
-        arr[si] = bx + Math.sin(tSec * 0.9 + si) * 0.22 * cycle;
-        arr[si + 1] = (by + cycle) % 3.8 + 0.12;
-        arr[si + 2] = bz + Math.cos(tSec * 0.8 + si) * 0.22 * cycle;
+      if (this.steamPoints && this.steamBasePos && this.steamPoints.visible) {
+        const posAttr = this.steamPoints.geometry.attributes.position as THREE.BufferAttribute;
+        const arr = posAttr.array as Float32Array;
+        for (let si = 0; si < arr.length; si += 3) {
+          const bx = this.steamBasePos[si];
+          const by = this.steamBasePos[si + 1];
+          const bz = this.steamBasePos[si + 2];
+          const cycle = (tSec * 0.55 + si * 0.19) % 3.6;
+          arr[si] = bx + Math.sin(tSec * 0.9 + si) * 0.22 * cycle;
+          arr[si + 1] = ((by + cycle) % 3.8) + 0.12;
+          arr[si + 2] = bz + Math.cos(tSec * 0.8 + si) * 0.22 * cycle;
+        }
+        posAttr.needsUpdate = true;
       }
-      posAttr.needsUpdate = true;
     }
 
     // 2. Player Cameras, Volumetric Flashlight Cones, Articulated Real Hands, Sneak/Climb Y, & Jumpscare Lunge
@@ -3594,7 +3814,7 @@ export class GameEngine {
       const orbitAngle = tSec * 0.16;
       const cam = this.playerRigs[0].camera;
       cam.up.set(0, 1, 0);
-      cam.fov = 64;
+      cam.fov = 72;
       cam.position.set(
         4.6 + Math.cos(orbitAngle) * 1.4,
         2.32 + Math.sin(tSec * 0.48) * 0.1,
@@ -3629,7 +3849,7 @@ export class GameEngine {
         const flashActive = sim.phase === 'playing' && p.alive && p.flashlightOn && p.battery > 0;
         const lowFlicker = p.battery < 18 ? 0.65 + Math.sin(tSec * 36) * 0.35 : 1;
         rig.flashlightSpot.intensity = flashActive
-          ? (p.isKeyHunter ? 10 : lightsTarget ? 7.5 : 10.2) * lowFlicker
+          ? (p.isKeyHunter ? 26 : lightsTarget ? 22 : 32) * lowFlicker
           : 0;
         rig.flashlightSpot.color.setHex(p.isKeyHunter ? 0xff4444 : 0xffffff);
         if (shadowsEnabled && i === 0) {
@@ -3650,20 +3870,20 @@ export class GameEngine {
           }
           dPos.needsUpdate = true;
         }
-        rig.flashlightConeMat.uniforms.uOpacity.value = (lightsTarget ? 0.008 : 0.014) * lowFlicker;
+        rig.flashlightConeMat.uniforms.uOpacity.value = (lightsTarget ? 0.015 : 0.026) * lowFlicker;
         rig.flashlightConeMat.uniforms.uTime.value = tSec;
         if (rig.flashlightLensMat) {
-          rig.flashlightLensMat.emissiveIntensity = flashActive ? 1.5 * lowFlicker : 0.08;
+          rig.flashlightLensMat.emissiveIntensity = flashActive ? 2.6 * lowFlicker : 0.08;
         }
         if (rig.flashlightLedMat) {
           const ledHex = p.battery <= 20 ? 0xef4444 : flashActive ? 0x10b981 : 0x475569;
           rig.flashlightLedMat.color.setHex(ledHex);
           rig.flashlightLedMat.emissive.setHex(ledHex);
-          rig.flashlightLedMat.emissiveIntensity = flashActive ? 1.45 : 0.25;
+          rig.flashlightLedMat.emissiveIntensity = flashActive ? 1.65 : 0.25;
         }
         if (rig.flashlightFlare) {
           rig.flashlightFlare.visible = beamVisible;
-          rig.flashlightFlare.material.opacity = 0.22 * lowFlicker;
+          rig.flashlightFlare.material.opacity = 0.36 * lowFlicker;
         }
 
         const isSteady = !p.alive || p.hidingSpotId !== null || p.climbingRigId !== null;
@@ -3686,7 +3906,7 @@ export class GameEngine {
           rig.camera.rotation.set(p.pitch + shakePitch, p.yaw + shakeYaw, roll, 'YXZ');
         }
 
-        const baseFov = this.settings.platformMode === 'vr' ? 92 : this.settings.fov;
+        const baseFov = this.settings.platformMode === 'vr' && this.settings.fov === 85 ? 96 : this.settings.fov;
         const targetFov = p.isKeyHunter ? baseFov + 6 : p.isSprinting ? baseFov + 7 : p.isSneaking ? baseFov - 4 : baseFov;
         rig.camera.fov += (targetFov - rig.camera.fov) * (1 - Math.exp(-8 * dt));
 
@@ -3731,6 +3951,13 @@ export class GameEngine {
           const reachFracR = heldPropRight ? 0.65 : Math.min(1, p.handReachTimer * 3.8);
           const reachFracL = heldPropLeft ? 0.65 : Math.min(1, p.leftHandReachTimer * 3.8);
 
+          const reachScale = i === 0 ? this.settings.vrReachScale : 1.0;
+          const vrLXScaled = vrLX * reachScale;
+          const vrLYScaled = vrLY * reachScale;
+          const vrLZScaled = vrLZ * reachScale;
+          const vrRXScaled = vrRX * reachScale;
+          const vrRYScaled = vrRY * reachScale;
+          const vrRZScaled = vrRZ * reachScale;
           if (leftTracked && this.vrHandState.leftTrackedQuat) {
             rig.camera.updateMatrix();
             _vrInvMat4.copy(rig.camera.matrix).invert();
@@ -3750,9 +3977,9 @@ export class GameEngine {
             rig.handFlashlight.quaternion.copy(_vrQuat);
           } else {
             rig.handsRig.leftArm.position.set(
-              -0.235 + reachFracL * 0.05 + vrLX * 0.72,
-              -0.21 + handBreath + reachFracL * 0.04 + vrLY * 0.68,
-              -0.34 - reachFracL * 0.24 - vrLZ * 0.85,
+              -0.235 + reachFracL * 0.05 + vrLXScaled * 0.72,
+              -0.21 + handBreath + reachFracL * 0.04 + vrLYScaled * 0.68,
+              -0.34 - reachFracL * 0.24 - vrLZScaled * 0.85,
             );
             rig.handsRig.leftArm.rotation.set(
               0.14 - reachFracL * 0.22 + vrLY * 0.95,
@@ -3762,16 +3989,16 @@ export class GameEngine {
             if (wristTorchMode) {
               // Mount torch cleanly onto left outer forearm cuff so palm & fingers stay completely free to pick objects
               rig.handFlashlight.position.set(
-                -0.285 + vrLX * 0.72,
-                -0.145 + handBreath + vrLY * 0.68,
-                -0.29 - vrLZ * 0.85,
+                -0.285 + vrLXScaled * 0.72,
+                -0.145 + handBreath + vrLYScaled * 0.68,
+                -0.29 - vrLZScaled * 0.85,
               );
               rig.handFlashlight.rotation.set(0.08 + vrLY * 0.85, -0.1 - vrLX * 1.05, 0);
             } else {
               rig.handFlashlight.position.set(
-                -0.235 + vrLX * 0.72,
-                -0.185 + handBreath + vrLY * 0.68,
-                -0.405 - vrLZ * 0.85,
+                -0.235 + vrLXScaled * 0.72,
+                -0.185 + handBreath + vrLYScaled * 0.68,
+                -0.405 - vrLZScaled * 0.85,
               );
               rig.handFlashlight.rotation.set(0.08 + vrLY * 0.9, -0.12 - vrLX * 1.1, 0);
             }
@@ -3794,9 +4021,9 @@ export class GameEngine {
             rig.handsRig.rightArm.quaternion.copy(_vrQuat);
           } else {
             rig.handsRig.rightArm.position.set(
-              0.255 - reachFracR * 0.08 + vrRX * 0.72,
-              -0.21 - handBreath + reachFracR * 0.05 + vrRY * 0.68,
-              -0.36 - reachFracR * 0.26 - vrRZ * 0.85,
+              0.255 - reachFracR * 0.08 + vrRXScaled * 0.72,
+              -0.21 - handBreath + reachFracR * 0.05 + vrRYScaled * 0.68,
+              -0.36 - reachFracR * 0.26 - vrRZScaled * 0.85,
             );
             rig.handsRig.rightArm.rotation.set(
               0.12 - reachFracR * 0.24 + vrRY * 0.95,
@@ -3882,6 +4109,7 @@ export class GameEngine {
 
           // Update subtle VR Hand Aim Rays & Reticles when VR / Free-Hand Mode is active
           const showVrRays =
+            this.settings.vrShowRays &&
             sim.phase === 'playing' &&
             rig.handsRig.group.visible &&
             (this.settings.platformMode === 'vr' ||
@@ -4066,19 +4294,22 @@ export class GameEngine {
     for (const plate of sim.pressurePlates) {
       const rig = this.pressurePlateRigs.get(plate.id);
       if (!rig) continue;
-      const hex = plate.activated ? 0x10b981 : 0xf59e0b;
-      rig.padMat.color.setHex(hex);
-      rig.padMat.emissive.setHex(hex);
-      rig.padMat.emissiveIntensity = plate.activated ? 1.85 : 0.75;
-      rig.ringMat.color.setHex(plate.activated ? 0x34d399 : 0xfacc15);
-      rig.ringMat.emissive.setHex(hex);
-      rig.padMesh.position.y = plate.activated ? 0.08 : 0.15;
+      if (this.plateLastActivated.get(plate.id) !== plate.activated) {
+        this.plateLastActivated.set(plate.id, plate.activated);
+        const hex = plate.activated ? 0x10b981 : 0xf59e0b;
+        rig.padMat.color.setHex(hex);
+        rig.padMat.emissive.setHex(hex);
+        rig.padMat.emissiveIntensity = plate.activated ? 1.85 : 0.75;
+        rig.ringMat.color.setHex(plate.activated ? 0x34d399 : 0xfacc15);
+        rig.ringMat.emissive.setHex(hex);
+        rig.padMesh.position.y = plate.activated ? 0.08 : 0.15;
+      }
     }
 
     // Online & LAN Remote Crewmates / Key Hunter Sync
-    const activePeerIds = new Set<string>();
+    this.activePeerIdsScratch.clear();
     for (const peer of this.remotePeers) {
-      activePeerIds.add(peer.id);
+      this.activePeerIdsScratch.add(peer.id);
       let rig = this.remotePeerRigs.get(peer.id);
       if (!rig) {
         rig = buildRemoteCrewmateAvatar('#38bdf8', this.textures.contactShadow);
@@ -4099,7 +4330,7 @@ export class GameEngine {
       rig.torchLight.intensity = peer.flashlightOn && peer.alive && !peer.isKeyHunter ? 48 : 0;
     }
     this.remotePeerRigs.forEach((rig, id) => {
-      if (!activePeerIds.has(id)) {
+      if (!this.activePeerIdsScratch.has(id)) {
         rig.group.visible = false;
       }
     });
@@ -4118,9 +4349,12 @@ export class GameEngine {
       const slideDist = door.openProgress * (rig.halfWidth * 0.94);
       rig.leftLeaf.position.x = -rig.halfWidth * 0.5 - slideDist;
       rig.rightLeaf.position.x = rig.halfWidth * 0.5 + slideDist;
-      const statusHex = door.locked ? 0xef4444 : 0x10b981;
-      rig.statusMat.color.setHex(statusHex);
-      rig.statusMat.emissive.setHex(statusHex);
+      if (this.doorLastLocked.get(door.id) !== door.locked) {
+        this.doorLastLocked.set(door.id, door.locked);
+        const statusHex = door.locked ? 0xef4444 : 0x10b981;
+        rig.statusMat.color.setHex(statusHex);
+        rig.statusMat.emissive.setHex(statusHex);
+      }
     }
 
     for (const cRig of sim.climbRigs) {
@@ -4139,11 +4373,12 @@ export class GameEngine {
       if (log.played) {
         rig.reelLeft.rotation.y = tSec * 3.5;
         rig.reelRight.rotation.y = tSec * 3.5;
-        rig.ledMat.color.setHex(0x10b981);
-        rig.ledMat.emissive.setHex(0x10b981);
-      } else {
-        rig.ledMat.color.setHex(0xef4444);
-        rig.ledMat.emissive.setHex(0xef4444);
+      }
+      if (this.logLastPlayed.get(log.id) !== log.played) {
+        this.logLastPlayed.set(log.id, log.played);
+        const ledHex = log.played ? 0x10b981 : 0xef4444;
+        rig.ledMat.color.setHex(ledHex);
+        rig.ledMat.emissive.setHex(ledHex);
       }
     }
 
@@ -4153,25 +4388,31 @@ export class GameEngine {
       if (!rig) continue;
       rig.holoOrb.rotation.y = tSec * 1.6;
       rig.holoOrb.position.y = 2.86 + Math.sin(tSec * 2.5) * 0.08;
-      const beaconHex = task.completed ? 0x10b981 : task.accentHex;
-      rig.beaconMat.color.setHex(beaconHex);
-      rig.beaconMat.emissive.setHex(beaconHex);
-      rig.beaconMat.emissiveIntensity = task.completed ? 2.2 : 1.5;
+      if (this.taskLastCompleted.get(task.id) !== task.completed) {
+        this.taskLastCompleted.set(task.id, task.completed);
+        const beaconHex = task.completed ? 0x10b981 : task.accentHex;
+        rig.beaconMat.color.setHex(beaconHex);
+        rig.beaconMat.emissive.setHex(beaconHex);
+        rig.beaconMat.emissiveIntensity = task.completed ? 2.2 : 1.5;
+      }
     }
     this.chargerRig.ringMesh.position.y = 2.32 + Math.sin(tSec * 2.2) * 0.06;
 
     for (const sw of sim.switches) {
       const rig = this.switchRigs.get(sw.id);
       if (!rig) continue;
-      const leverRot = sw.isOn ? -0.58 : 0.58;
-      const ledHex = sw.isOn ? 0x10b981 : 0xef4444;
-      for (const lever of rig.levers) {
-        lever.rotation.x = leverRot;
-      }
-      for (const mat of rig.ledMats) {
-        mat.color.setHex(ledHex);
-        mat.emissive.setHex(ledHex);
-        mat.emissiveIntensity = sw.isOn ? 2.1 : 1.3;
+      if (this.switchLastOn.get(sw.id) !== sw.isOn) {
+        this.switchLastOn.set(sw.id, sw.isOn);
+        const leverRot = sw.isOn ? -0.58 : 0.58;
+        const ledHex = sw.isOn ? 0x10b981 : 0xef4444;
+        for (const lever of rig.levers) {
+          lever.rotation.x = leverRot;
+        }
+        for (const mat of rig.ledMats) {
+          mat.color.setHex(ledHex);
+          mat.emissive.setHex(ledHex);
+          mat.emissiveIntensity = sw.isOn ? 2.1 : 1.3;
+        }
       }
     }
 
@@ -4205,7 +4446,7 @@ export class GameEngine {
       if (!mesh) continue;
       let containerOpen = true;
       if (item.drawerId) {
-        const parentDrawer = sim.drawers.find((d) => d.id === item.drawerId);
+        const parentDrawer = this.drawerById.get(item.drawerId);
         containerOpen = Boolean(parentDrawer && parentDrawer.openProgress > 0.02);
       } else {
         mesh.rotation.y = tSec * 1.35;
@@ -4213,24 +4454,34 @@ export class GameEngine {
       mesh.visible = !item.collected && containerOpen;
     }
 
-    // 6. SUPER-BIG Key-Face Chasers animation (hidden during Become-the-Key PvP hunt)
+    // 6. SUPER-BIG Key-Face Chasers animation (distance culled + state-cached + 4-light pool)
+    const hideAllChasers = sim.matchVariant === 'become_key';
+    const checkCull = !isTitle && sim.localSplitCount === 1;
     for (let idx = 0; idx < sim.chasers.length; idx++) {
       const chaser = sim.chasers[idx];
       const rig = this.chaserRigs.get(chaser.id);
       if (!rig) continue;
-      if (sim.matchVariant === 'become_key') {
+      if (hideAllChasers) {
         rig.group.visible = false;
         continue;
       }
 
       if (chaser.state === 'ko') {
+        rig.lastMode = 'ko';
         if (chaser.koTimer <= 0) {
           rig.group.visible = false;
           continue;
         }
+        rig.group.visible = true;
         const p = chaser.koTimer / 0.45;
         rig.group.scale.setScalar(Math.max(0.05, p * chaser.scale));
         rig.group.rotation.x = (1 - p) * 1.2;
+        continue;
+      }
+
+      const isJumpscareTarget = sim.jumpscareTimer > 0 && sim.jumpscareChaserId === chaser.id;
+      if (checkCull && !isJumpscareTarget && !isWithinCullRadiusSq(chaser.x, chaser.z, p1x, p1z, 84 * 84)) {
+        rig.group.visible = false;
         continue;
       }
 
@@ -4244,123 +4495,142 @@ export class GameEngine {
       rig.group.rotation.x = chaser.state === 'windup' ? -0.18 : chaser.state === 'chase' ? -0.06 : 0;
 
       // Articulated horror head tilt/twitch & gaping jaw kinematics
-      if (!(sim.jumpscareTimer > 0 && sim.jumpscareChaserId === chaser.id)) {
+      if (!isJumpscareTarget) {
         rig.headGroup.rotation.z = chaser.headTwitch ?? 0;
         rig.headGroup.rotation.x =
           chaser.state === 'windup' ? -0.22 : chaser.state === 'chase' ? -0.08 : 0;
         rig.jawGroup.rotation.x = (chaser.jawOpen ?? 0) * 0.82;
       }
 
-      const isHunting = (chaser.investigateTimer ?? 0) > 0 || (chaser.noiseTimer ?? 0) > 0;
+      const mode = computeChaserVisualMode(chaser);
+      const modeChanged = rig.lastMode !== mode;
+      if (modeChanged) {
+        rig.lastMode = mode;
+        if (mode === 'hit') {
+          rig.visorMat.emissive.setHex(0xffffff);
+          rig.visorMat.emissiveIntensity = 4.2;
+          rig.coreMat.emissive.setHex(0xffffff);
+          rig.coreMat.emissiveIntensity = 2.0;
+          for (const fl of rig.eyeFlares) {
+            fl.material.color.setHex(0xffffff);
+            fl.material.opacity = 0.95;
+            fl.scale.set(0.32, 0.24, 1);
+          }
+          for (const bm of rig.brassMats) {
+            bm.emissive.setHex(0xffffff);
+            bm.emissiveIntensity = 0.55;
+          }
+        } else if (mode === 'windup') {
+          rig.visorMat.emissive.setHex(0xff1e1e);
+          rig.visorMat.emissiveIntensity = 4.5;
+          rig.coreMat.emissive.setHex(0xef4444);
+          rig.coreMat.emissiveIntensity = 2.4;
+          for (const fl of rig.eyeFlares) {
+            fl.material.color.setHex(0xff2222);
+            fl.material.opacity = 1.0;
+            fl.scale.set(0.36, 0.26, 1);
+          }
+          for (const bm of rig.brassMats) {
+            bm.color.setHex(0xef4444);
+            bm.emissive.setHex(0x991b1b);
+            bm.emissiveIntensity = 0.9;
+          }
+        } else if (mode === 'alert') {
+          rig.visorMat.emissive.setHex(0xff1a1a);
+          rig.visorMat.emissiveIntensity = 3.5;
+          rig.coreMat.emissive.setHex(0xef4444);
+          rig.coreMat.emissiveIntensity = 1.75;
+          for (const fl of rig.eyeFlares) {
+            fl.material.color.setHex(0xff1a1a);
+            fl.material.opacity = 0.92;
+            fl.scale.set(0.32, 0.24, 1);
+          }
+          for (let bi = 0; bi < rig.brassMats.length; bi++) {
+            const bm = rig.brassMats[bi];
+            bm.color.setHex(bi === 2 ? 0x991b1b : 0xdc2626);
+            bm.emissive.setHex(0x991b1b);
+          }
+        } else if (mode === 'stun') {
+          rig.visorMat.emissive.setHex(0x38bdf8);
+          rig.visorMat.emissiveIntensity = 1.6;
+          rig.coreMat.emissive.setHex(0x38bdf8);
+          rig.coreMat.emissiveIntensity = 1.1;
+          for (const fl of rig.eyeFlares) {
+            fl.material.color.setHex(0x38bdf8);
+            fl.material.opacity = 0.55;
+            fl.scale.set(0.2, 0.14, 1);
+          }
+          for (let bi = 0; bi < rig.brassMats.length; bi++) {
+            const bm = rig.brassMats[bi];
+            bm.color.setHex(bi === 2 ? rig.trimBrassHex : rig.baseBrassHex);
+            bm.emissive.setHex(0x000000);
+            bm.emissiveIntensity = 0;
+          }
+        } else if (mode === 'hunt') {
+          rig.visorMat.emissive.setHex(0xff6b00);
+          rig.coreMat.emissive.setHex(0xf97316);
+          rig.coreMat.emissiveIntensity = 0.85;
+          for (const fl of rig.eyeFlares) {
+            fl.material.color.setHex(0xff7b00);
+            fl.material.opacity = 0.85;
+            fl.scale.set(0.27, 0.2, 1);
+          }
+          for (let bi = 0; bi < rig.brassMats.length; bi++) {
+            const bm = rig.brassMats[bi];
+            bm.color.setHex(bi === 2 ? rig.trimBrassHex : rig.baseBrassHex);
+            bm.emissive.setHex(0x7c2d12);
+            bm.emissiveIntensity = 0.25;
+          }
+        } else {
+          rig.visorMat.emissive.setHex(rig.baseEmissiveHex);
+          rig.visorMat.emissiveIntensity = 0.95;
+          rig.coreMat.emissive.setHex(rig.baseEmissiveHex);
+          rig.coreMat.emissiveIntensity = 0.36;
+          for (const fl of rig.eyeFlares) {
+            fl.material.color.setHex(rig.baseEmissiveHex);
+            fl.material.opacity = 0.68;
+            fl.scale.set(0.22, 0.16, 1);
+          }
+          for (let bi = 0; bi < rig.brassMats.length; bi++) {
+            const bm = rig.brassMats[bi];
+            bm.color.setHex(bi === 2 ? rig.trimBrassHex : rig.baseBrassHex);
+            bm.emissive.setHex(0x000000);
+            bm.emissiveIntensity = 0;
+          }
+        }
+      }
 
-      if (chaser.hitFlashTimer > 0) {
-        rig.visorMat.emissive.setHex(0xffffff);
-        rig.visorMat.emissiveIntensity = 4.2;
-        rig.coreMat.emissive.setHex(0xffffff);
-        rig.coreMat.emissiveIntensity = 2.0;
-        rig.faceLight.color.setHex(0xffffff);
-        rig.faceLight.intensity = 4.5;
-        for (const fl of rig.eyeFlares) {
-          fl.material.color.setHex(0xffffff);
-          fl.material.opacity = 0.95;
-          fl.scale.set(0.32, 0.24, 1);
-        }
-        for (const bm of rig.brassMats) {
-          bm.emissive.setHex(0xffffff);
-          bm.emissiveIntensity = 0.55;
-        }
-      } else if (chaser.state === 'windup') {
-        rig.visorMat.emissive.setHex(0xff1e1e);
-        rig.visorMat.emissiveIntensity = 4.5;
-        rig.coreMat.emissive.setHex(0xef4444);
-        rig.coreMat.emissiveIntensity = 2.4;
-        rig.faceLight.color.setHex(0xff1e1e);
-        rig.faceLight.intensity = 5.6;
-        for (const fl of rig.eyeFlares) {
-          fl.material.color.setHex(0xff2222);
-          fl.material.opacity = 1.0;
-          fl.scale.set(0.36, 0.26, 1);
-        }
-        for (const bm of rig.brassMats) {
-          bm.color.setHex(0xef4444);
-          bm.emissive.setHex(0x991b1b);
-          bm.emissiveIntensity = 0.9;
-        }
-      } else if (chaser.nearAlert || chaser.state === 'chase') {
-        // Keys glow CRIMSON RED when near (<6.8m) before spotting you at 3 feet!
+      if (mode === 'alert') {
         const pulse = 0.72 + Math.sin(tSec * 12) * 0.25;
-        rig.visorMat.emissive.setHex(0xff1a1a);
-        rig.visorMat.emissiveIntensity = 3.5;
-        rig.coreMat.emissive.setHex(0xef4444);
-        rig.coreMat.emissiveIntensity = 1.75;
-        rig.faceLight.color.setHex(0xef4444);
-        rig.faceLight.intensity = 3.8 + Math.sin(tSec * 12) * 1.1;
-        for (const fl of rig.eyeFlares) {
-          fl.material.color.setHex(0xff1a1a);
-          fl.material.opacity = 0.92;
-          fl.scale.set(0.32, 0.24, 1);
-        }
         for (let bi = 0; bi < rig.brassMats.length; bi++) {
-          const bm = rig.brassMats[bi];
-          bm.color.setHex(bi === 2 ? 0x991b1b : 0xdc2626);
-          bm.emissive.setHex(0x991b1b);
-          bm.emissiveIntensity = pulse;
+          rig.brassMats[bi].emissiveIntensity = pulse;
         }
-      } else if (chaser.state === 'stunned') {
-        rig.visorMat.emissive.setHex(0x38bdf8);
-        rig.visorMat.emissiveIntensity = 1.6;
-        rig.coreMat.emissive.setHex(0x38bdf8);
-        rig.coreMat.emissiveIntensity = 1.1;
-        rig.faceLight.color.setHex(0x38bdf8);
-        rig.faceLight.intensity = 1.6;
-        for (const fl of rig.eyeFlares) {
-          fl.material.color.setHex(0x38bdf8);
-          fl.material.opacity = 0.55;
-          fl.scale.set(0.2, 0.14, 1);
-        }
-        for (let bi = 0; bi < rig.brassMats.length; bi++) {
-          const bm = rig.brassMats[bi];
-          bm.color.setHex(bi === 2 ? rig.trimBrassHex : rig.baseBrassHex);
-          bm.emissive.setHex(0x000000);
-          bm.emissiveIntensity = 0;
-        }
-      } else if (isHunting) {
-        // Hunting noise / investigating corner: eerie burning amber eyes & faint red sheen
-        rig.visorMat.emissive.setHex(0xff6b00);
+      } else if (mode === 'hunt') {
         rig.visorMat.emissiveIntensity = 2.1 + Math.sin(tSec * 8) * 0.45;
-        rig.coreMat.emissive.setHex(0xf97316);
-        rig.coreMat.emissiveIntensity = 0.85;
-        rig.faceLight.color.setHex(0xf97316);
-        rig.faceLight.intensity = 1.85;
-        for (const fl of rig.eyeFlares) {
-          fl.material.color.setHex(0xff7b00);
-          fl.material.opacity = 0.85;
-          fl.scale.set(0.27, 0.2, 1);
-        }
-        for (let bi = 0; bi < rig.brassMats.length; bi++) {
-          const bm = rig.brassMats[bi];
-          bm.color.setHex(bi === 2 ? rig.trimBrassHex : rig.baseBrassHex);
-          bm.emissive.setHex(0x7c2d12);
-          bm.emissiveIntensity = 0.25;
-        }
+      }
+    }
+
+    // Update fixed 4-light pool onto the nearest Key-Faces within 46m (intensity=0 keeps light count static)
+    const lightAssignments = hideAllChasers
+      ? []
+      : assignNearestChaserLights(
+          sim.chasers,
+          this.chaserBaseEmissiveById,
+          p1x,
+          p1z,
+          tSec,
+          this.chaserLightPool.length,
+          46 * 46,
+        );
+    for (let li = 0; li < this.chaserLightPool.length; li++) {
+      const pl = this.chaserLightPool[li];
+      const assign = lightAssignments[li];
+      if (assign) {
+        pl.position.set(assign.x, assign.y, assign.z);
+        pl.color.setHex(assign.colorHex);
+        pl.intensity = assign.intensity;
       } else {
-        rig.visorMat.emissive.setHex(rig.baseEmissiveHex);
-        rig.visorMat.emissiveIntensity = 0.95;
-        rig.coreMat.emissive.setHex(rig.baseEmissiveHex);
-        rig.coreMat.emissiveIntensity = 0.36;
-        rig.faceLight.color.setHex(rig.baseEmissiveHex);
-        rig.faceLight.intensity = 1.05;
-        for (const fl of rig.eyeFlares) {
-          fl.material.color.setHex(rig.baseEmissiveHex);
-          fl.material.opacity = 0.68;
-          fl.scale.set(0.22, 0.16, 1);
-        }
-        for (let bi = 0; bi < rig.brassMats.length; bi++) {
-          const bm = rig.brassMats[bi];
-          bm.color.setHex(bi === 2 ? rig.trimBrassHex : rig.baseBrassHex);
-          bm.emissive.setHex(0x000000);
-          bm.emissiveIntensity = 0;
-        }
+        pl.intensity = 0;
       }
     }
 
@@ -4368,7 +4638,10 @@ export class GameEngine {
     const slideDist = sim.exitDoor.openProgress * (sim.exitDoor.width * 0.46);
     this.exitDoorRig.leftLeaf.position.x = -sim.exitDoor.width * 0.25 - slideDist;
     this.exitDoorRig.rightLeaf.position.x = sim.exitDoor.width * 0.25 + slideDist;
-    this.exitDoorRig.beaconLight.color.setHex(sim.exitDoor.unlocked ? 0x10b981 : 0x38bdf8);
+    if (this.lastExitUnlocked !== sim.exitDoor.unlocked) {
+      this.lastExitUnlocked = sim.exitDoor.unlocked;
+      this.exitDoorRig.beaconLight.color.setHex(sim.exitDoor.unlocked ? 0x10b981 : 0x38bdf8);
+    }
 
     for (let i = 0; i < 6; i++) {
       const mat = this.exitDoorRig.taskBeacons[i];

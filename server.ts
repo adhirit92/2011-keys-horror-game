@@ -6,14 +6,14 @@ import fs from 'node:fs';
 import express from 'express';
 import { GoogleGenAI } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
-import { buildZipArchive, collectProjectFiles } from './server/zipBuilder';
+import { buildZipArchive, collectProjectFiles } from './server/zipBuilder.ts';
 
-let cachedTtsAi: GoogleGenAI | null = null;
+let cachedAudioAi: GoogleGenAI | null = null;
 function getTtsAi(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
-  if (!cachedTtsAi) {
-    cachedTtsAi = new GoogleGenAI({
+  if (!cachedAudioAi) {
+    cachedAudioAi = new GoogleGenAI({
       apiKey,
       apiVersion: 'v1beta',
       httpOptions: {
@@ -23,34 +23,34 @@ function getTtsAi(): GoogleGenAI | null {
       },
     });
   }
-  return cachedTtsAi;
+  return cachedAudioAi;
 }
 
 type TtsTone = 'commander' | 'tape' | 'urgent';
 
 const ttsCache = new Map<string, Buffer>();
 const inFlightTts = new Map<string, Promise<Buffer>>();
-const MAX_TTS_CACHE = 140;
+const MAX_TTS_CACHE = 160;
 
-function getVoiceActorConfig(tone: TtsTone): { voiceName: string; style: string } {
+function getVoiceActorConfig(tone: TtsTone): { voice: string; style: string } {
   if (tone === 'urgent') {
     return {
-      voiceName: 'Fenrir',
+      voice: 'Fenrir',
       style:
-        'Gritty veteran starship commander speaking urgently into a tactical headset mic under pressure, natural human breath and gravity, realistic voice acting.',
+        'Gritty veteran starship commander Marcus Vance speaking with focused tactical urgency into a clear crew headset, natural human breath and gravity, crisp articulation.',
     };
   }
   if (tone === 'tape') {
     return {
-      voiceName: 'Puck',
+      voice: 'Kore',
       style:
-        'Crisp 1990s industrial safety narrator and archival cassette recording, authentic human pacing, subtle eerie seriousness.',
+        'Composed starship science officer recording an eerie archival black-box cassette log, realistic human cadence, subtle breath pauses and clarity.',
     };
   }
   return {
-    voiceName: 'Charon',
+    voice: 'Charon',
     style:
-      'Calm, authoritative human spaceship officer Marcus Vance on crew comms, warm natural baritone, steady realistic cadence with human breath pauses.',
+      'Warm, grounded, authoritative veteran human spaceship captain Marcus Vance on clean crew comms, deep reassuring baritone, natural conversational pacing and breath.',
   };
 }
 
@@ -62,47 +62,47 @@ async function synthesizeHumanVoiceWav(text: string, tone: TtsTone): Promise<Buf
   const existingPromise = inFlightTts.get(cacheKey);
   if (existingPromise) return existingPromise;
 
-  const ttsAi = getTtsAi();
-  if (!ttsAi) {
+  const audioAi = getTtsAi();
+  if (!audioAi) {
     throw Object.assign(new Error('Voice acting requires GEMINI_API_KEY in Settings > Secrets.'), {
       statusCode: 503,
     });
   }
 
   const job = (async () => {
-    const { voiceName, style } = getVoiceActorConfig(tone);
+    const { voice, style } = getVoiceActorConfig(tone);
     const tryModels = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] as const;
     let lastErr: unknown = null;
 
     for (const model of tryModels) {
       try {
-        const response = await ttsAi.models.generateContent({
+        const interaction = await audioAi.interactions.create({
           model,
-          contents: [
+          input: [
             {
-              role: 'user',
-              parts: [
+              type: 'text',
+              text,
+              annotations: [
                 {
-                  text,
-                  speechMetadata: {
-                    style,
-                  },
+                  type: 'speech_metadata',
+                  style,
                 },
               ],
             },
           ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName },
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [
+              {
+                language: 'en-US',
+                voice,
               },
-            },
+            ],
           },
+          store: false,
         });
 
-        const base64Audio =
-          response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        const base64Audio = interaction.output_audio?.data;
         if (!base64Audio) {
           throw new Error('TTS model returned no audio payload.');
         }

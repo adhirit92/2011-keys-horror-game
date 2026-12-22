@@ -78,6 +78,7 @@ export interface VrInputResult {
   rightHandMoveDeltaZ: number;
   nextLeftButtons: boolean[];
   nextRightButtons: boolean[];
+  nextSnapDir: -1 | 0 | 1;
 }
 
 function createSingleHand(curl: number): SingleVrHandPose {
@@ -165,6 +166,22 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
+export function computeVrSnapTurnStep(
+  stickX: number,
+  prevSnapDir: -1 | 0 | 1,
+  snapAngleRad = Math.PI / 4,
+): { turnDelta: number; nextSnapDir: -1 | 0 | 1 } {
+  const dir: -1 | 0 | 1 =
+    stickX >= 0.62 ? 1 : stickX <= -0.62 ? -1 : Math.abs(stickX) < 0.28 ? 0 : prevSnapDir;
+  if (dir !== 0 && dir !== prevSnapDir) {
+    return {
+      turnDelta: -dir * snapAngleRad,
+      nextSnapDir: dir,
+    };
+  }
+  return { turnDelta: 0, nextSnapDir: dir };
+}
+
 export function mapXrControllersToInput(params: {
   left: VrControllerSnapshot | null;
   right: VrControllerSnapshot | null;
@@ -175,6 +192,8 @@ export function mapXrControllersToInput(params: {
   isKeyHunter: boolean;
   freeHandMode: boolean;
   allowStickPitch: boolean;
+  turnMode?: 'smooth' | 'snap';
+  prevSnapDir?: -1 | 0 | 1;
 }): VrInputResult {
   const {
     left,
@@ -186,7 +205,10 @@ export function mapXrControllersToInput(params: {
     isKeyHunter,
     freeHandMode,
     allowStickPitch,
+    turnMode = 'smooth',
+    prevSnapDir = 0,
   } = params;
+  let nextSnapDir: -1 | 0 | 1 = prevSnapDir;
 
   let forward = 0;
   let strafe = 0;
@@ -269,8 +291,16 @@ export function mapXrControllersToInput(params: {
       handMoveDeltaY += dy;
       rightHandMoveDeltaX += dx;
       rightHandMoveDeltaY += dy;
+    } else if (turnMode === 'snap') {
+      const snap = computeVrSnapTurnStep(rStick.x, nextSnapDir);
+      turnDelta += snap.turnDelta;
+      nextSnapDir = snap.nextSnapDir;
+      if (allowStickPitch) {
+        pitchDelta -= rStick.y * 1.45 * frameDt;
+      }
     } else {
       turnDelta -= rStick.x * 2.35 * frameDt;
+      nextSnapDir = 0;
       if (allowStickPitch) {
         pitchDelta -= rStick.y * 1.45 * frameDt;
       }
@@ -351,6 +381,7 @@ export function mapXrControllersToInput(params: {
     rightHandMoveDeltaZ: 0,
     nextLeftButtons,
     nextRightButtons,
+    nextSnapDir,
   };
 }
 
@@ -362,8 +393,20 @@ export function mapStandardGamepadVrToInput(params: {
   hasGunEquipped: boolean;
   isKeyHunter: boolean;
   freeHandMode: boolean;
+  turnMode?: 'smooth' | 'snap';
+  prevSnapDir?: -1 | 0 | 1;
 }): VrInputResult {
-  const { axes, buttons, prevButtons, frameDt, hasGunEquipped, isKeyHunter, freeHandMode } = params;
+  const {
+    axes,
+    buttons,
+    prevButtons,
+    frameDt,
+    hasGunEquipped,
+    isKeyHunter,
+    freeHandMode,
+    turnMode = 'smooth',
+    prevSnapDir = 0,
+  } = params;
   const pressed = (idx: number) => Boolean(buttons[idx]?.pressed);
   const edge = (idx: number) => pressed(idx) && !prevButtons[idx];
 
@@ -386,6 +429,7 @@ export function mapStandardGamepadVrToInput(params: {
   let turnDelta = 0;
   let pitchDelta = 0;
 
+  let nextSnapDir: -1 | 0 | 1 = prevSnapDir;
   if (lbHeld && !rbHeld) {
     // Steer Left Hand directly with Right Stick (or Both if freeHandMode)
     const dx = rx * frameDt * 1.1;
@@ -410,8 +454,14 @@ export function mapStandardGamepadVrToInput(params: {
     leftHandMoveDeltaY = dy;
     rightHandMoveDeltaX = dx;
     rightHandMoveDeltaY = dy;
+  } else if (turnMode === 'snap') {
+    const snap = computeVrSnapTurnStep(rx, nextSnapDir);
+    turnDelta = snap.turnDelta;
+    nextSnapDir = snap.nextSnapDir;
+    pitchDelta = -ry * 1.55 * frameDt;
   } else {
     turnDelta = -rx * 2.4 * frameDt;
+    nextSnapDir = 0;
     pitchDelta = -ry * 1.55 * frameDt;
   }
 
@@ -488,6 +538,7 @@ export function mapStandardGamepadVrToInput(params: {
     rightHandMoveDeltaZ: 0,
     nextLeftButtons: [],
     nextRightButtons: buttons.map((b) => Boolean(b.pressed)),
+    nextSnapDir,
   };
 }
 

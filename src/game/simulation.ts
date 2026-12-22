@@ -2980,17 +2980,19 @@ export function stepSimulationMulti(
     updateGuideGuidance(state);
   }
 
-  // 4. Smarter & Scarier Key-Face AI: Sound tracking, Dark Flashlight Beam detection, Corner Pursuit,
-  //    Pack Spot Alerts, Predictive Intercept, Multi-Angle Steering, & Jaw/Head Horror Kinematics.
+  // 4. Smarter & Scarier Key-Face AI: Sound tracking, Dark Flashlight Beam detection, Corner Carry Pursuit,
+  //    Coordinated Pincer Pack Alerts, Predictive Intercept, Wall-Follow Anti-Stuck Steering, & Horror Kinematics.
   const chDef = CHAPTER_DEFS[state.chapter - 1] ?? CHAPTER_DEFS[0];
   const chSpeedMult = chDef.chaserSpeedScale * difficultyMult;
   const exposedPlayers = state.players.filter((p) => p.alive && !p.hidingSpotId && !p.climbingRigId && !p.isKeyHunter);
-  const whiskerAngles = [0, 0.56, -0.56, 1.08, -1.08, 1.54, -1.54];
+  const whiskerAngles = [0, 0.52, -0.52, 1.02, -1.02, 1.52, -1.52, 2.08, -2.08];
 
   for (const chaser of state.chasers) {
     if (chaser.state === 'ko') {
       chaser.koTimer = Math.max(0, chaser.koTimer - dt);
       chaser.nearAlert = false;
+      chaser.chaseMomentum = 0;
+      chaser.stuckTimer = 0;
       chaser.jawOpen = 0;
       chaser.headTwitch = 0;
       continue;
@@ -3000,6 +3002,8 @@ export function stepSimulationMulti(
       chaser.nearAlert = false;
       chaser.investigateTimer = 0;
       chaser.noiseTimer = 0;
+      chaser.chaseMomentum = 0;
+      chaser.stuckTimer = 0;
       chaser.jawOpen = 0.25;
       chaser.headTwitch = Math.sin(state.elapsedTime * 28) * 0.22;
       if (chaser.stunTimer <= 0) {
@@ -3038,19 +3042,19 @@ export function stepSimulationMulti(
         cand.isSprinting &&
         hasLineOfSight(chaser.x, chaser.z, cand.x, cand.z, state.boxes, state.cylinders, state.doors, false);
 
-      // Flashlight beam detection in dark wings: shining a lit torch straight at a Key alerts it from 9.5m!
+      // Flashlight beam detection in dark wings: shining a lit torch toward a Key alerts it from 11.5m!
       const candRoom = getRoomAtPosition(cand.x, cand.z);
-      if (candRoom.isDark && cand.flashlightOn && cand.battery > 0 && d <= 9.5 && d > 0.4) {
+      if (candRoom.isDark && cand.flashlightOn && cand.battery > 0 && d <= 11.5 && d > 0.4) {
         const pDir = getForwardVector(cand.yaw, 0);
         const dotToChaser = ((chaser.x - cand.x) / d) * pDir.x + ((chaser.z - cand.z) / d) * pDir.z;
         if (
-          dotToChaser > 0.8 &&
+          dotToChaser > 0.78 &&
           hasLineOfSight(cand.x, cand.z, chaser.x, chaser.z, state.boxes, state.cylinders, state.doors, true)
         ) {
           beamLitAlert = true;
           chaser.noiseX = cand.x;
           chaser.noiseZ = cand.z;
-          chaser.noiseTimer = Math.max(chaser.noiseTimer ?? 0, 2.8);
+          chaser.noiseTimer = Math.max(chaser.noiseTimer ?? 0, 3.4);
         }
       }
 
@@ -3164,6 +3168,7 @@ export function stepSimulationMulti(
     const prevState = chaser.state;
     if (!canDetectTarget || !targetPlayer) {
       chaser.state = 'patrol';
+      chaser.chaseMomentum = Math.max(0, (chaser.chaseMomentum ?? 0) - dt * 1.4);
       if ((chaser.investigateTimer ?? 0) > 0) {
         chaser.investigateTimer = Math.max(0, (chaser.investigateTimer ?? 0) - dt);
       }
@@ -3172,20 +3177,29 @@ export function stepSimulationMulti(
       }
     } else {
       chaser.state = 'chase';
-      chaser.lastSeenX = targetPlayer.x;
-      chaser.lastSeenZ = targetPlayer.z;
-      chaser.investigateTimer = 4.2;
+      chaser.chaseMomentum = Math.min(1, (chaser.chaseMomentum ?? 0) + dt * 0.65);
+      const vel = playerVelById.get(targetPlayer.id) ?? { vx: 0, vz: 0 };
+      chaser.lastVelX = vel.vx;
+      chaser.lastVelZ = vel.vz;
+      // Store slightly projected corner-carry point so losing sight around a bend leads the Key around it
+      const vLen = Math.hypot(vel.vx, vel.vz);
+      const carryDist = vLen > 0.4 ? Math.min(1.0, vLen * 0.25) : 0;
+      chaser.lastSeenX = targetPlayer.x + (vLen > 0.4 ? (vel.vx / vLen) * carryDist : 0);
+      chaser.lastSeenZ = targetPlayer.z + (vLen > 0.4 ? (vel.vz / vLen) * carryDist : 0);
+      chaser.investigateTimer = 5.2;
       chaser.noiseTimer = 0;
 
       if (prevState === 'patrol') {
         events.push({ type: 'chaser_spot', x: chaser.x, y: 2.2, z: chaser.z });
-        // Pack Alert: nearby Keys converge toward the spotted crewmate!
+        // Coordinated Pack Alert: nearby Keys cut off the target's predicted escape path!
+        const interceptX = targetPlayer.x + vel.vx * 1.1;
+        const interceptZ = targetPlayer.z + vel.vz * 1.1;
         for (const ally of state.chasers) {
           if (ally.id === chaser.id || ally.state !== 'patrol') continue;
-          if (Math.hypot(ally.x - chaser.x, ally.z - chaser.z) <= 20.0) {
-            ally.noiseX = targetPlayer.x;
-            ally.noiseZ = targetPlayer.z;
-            ally.noiseTimer = Math.max(ally.noiseTimer ?? 0, 4.0);
+          if (Math.hypot(ally.x - chaser.x, ally.z - chaser.z) <= 28.0) {
+            ally.noiseX = interceptX;
+            ally.noiseZ = interceptZ;
+            ally.noiseTimer = Math.max(ally.noiseTimer ?? 0, 4.8);
           }
         }
       }
@@ -3205,25 +3219,26 @@ export function stepSimulationMulti(
     if (chaser.state === 'chase' && targetPlayer) {
       mode = 'chase';
       const vel = playerVelById.get(targetPlayer.id) ?? { vx: 0, vz: 0 };
-      const leadSec = Math.min(0.42, (distToPlayer / Math.max(moveSpeed, 1)) * 0.45);
+      const leadSec = Math.min(0.55, (distToPlayer / Math.max(moveSpeed, 1)) * 0.55);
       targetX = targetPlayer.x + vel.vx * leadSec;
       targetZ = targetPlayer.z + vel.vz * leadSec;
-      moveSpeed *= 1.42;
+      moveSpeed *= 1.44;
       if (chaser.archetype === 'charger' && distToPlayer > 1.8) {
-        moveSpeed *= 1.15;
-      } else if (chaser.archetype === 'flanker' && distToPlayer > 2.2) {
+        moveSpeed *= 1.14 + (chaser.chaseMomentum ?? 0) * 0.16;
+      } else if (chaser.archetype === 'flanker' && distToPlayer > 2.4) {
         const dx = targetPlayer.x - chaser.x;
         const dz = targetPlayer.z - chaser.z;
-        const perpX = -dz / (distToPlayer || 1);
-        const perpZ = dx / (distToPlayer || 1);
-        targetX += perpX * 1.6;
-        targetZ += perpZ * 1.6;
+        const flankSide = chaser.id.charCodeAt(chaser.id.length - 1) % 2 === 0 ? 1 : -1;
+        const perpX = (-dz / (distToPlayer || 1)) * flankSide;
+        const perpZ = (dx / (distToPlayer || 1)) * flankSide;
+        targetX += perpX * 2.8;
+        targetZ += perpZ * 2.8;
       }
     } else if ((chaser.investigateTimer ?? 0) > 0 && chaser.lastSeenX != null && chaser.lastSeenZ != null) {
       mode = 'investigate';
       targetX = chaser.lastSeenX;
       targetZ = chaser.lastSeenZ;
-      moveSpeed *= 1.14;
+      moveSpeed *= 1.18;
       if (Math.hypot(targetX - chaser.x, targetZ - chaser.z) < 0.85) {
         chaser.investigateTimer = 0;
       }
@@ -3231,7 +3246,7 @@ export function stepSimulationMulti(
       mode = 'noise';
       targetX = chaser.noiseX;
       targetZ = chaser.noiseZ;
-      moveSpeed *= 1.08;
+      moveSpeed *= 1.12;
       if (Math.hypot(targetX - chaser.x, targetZ - chaser.z) < 0.95) {
         chaser.noiseTimer = 0;
       }
@@ -3239,7 +3254,7 @@ export function stepSimulationMulti(
       const wp = chaser.patrolPoints[chaser.patrolIndex];
       targetX = wp.x;
       targetZ = wp.z;
-      moveSpeed *= 0.82;
+      moveSpeed *= 0.85;
       if (Math.hypot(targetX - chaser.x, targetZ - chaser.z) < 0.9) {
         chaser.patrolIndex = (chaser.patrolIndex + 1) % chaser.patrolPoints.length;
       }
@@ -3251,8 +3266,15 @@ export function stepSimulationMulti(
     const stepDist = moveSpeed * dt;
     const baseAngle = Math.atan2(tz, tx);
 
+    if ((chaser.wallFollowTimer ?? 0) > 0) {
+      chaser.wallFollowTimer = Math.max(0, (chaser.wallFollowTimer ?? 0) - dt);
+    }
+
     let bestPos = { x: chaser.x, z: chaser.z };
     let bestScore = -Infinity;
+    let bestMoveDist = 0;
+    let bestOffset = 0;
+    const followBiasSign = (chaser.wallFollowTimer ?? 0) > 0 ? (chaser.wallFollowSign ?? 1) : 0;
 
     for (const offset of whiskerAngles) {
       const ang = baseAngle + offset;
@@ -3275,11 +3297,27 @@ export function stepSimulationMulti(
       const moveDist = Math.hypot(dxMove, dzMove);
       if (moveDist < stepDist * 0.14 && offset !== 0) continue;
       const progressTowardTarget = (dxMove * tx + dzMove * tz) / tDist;
-      const score = progressTowardTarget + moveDist * 0.25 - Math.abs(offset) * 0.03;
+      const wallFollowBonus =
+        followBiasSign !== 0 && Math.sign(offset) === followBiasSign ? 0.35 * stepDist : 0;
+      const score = progressTowardTarget + moveDist * 0.28 + wallFollowBonus - Math.abs(offset) * 0.025;
       if (score > bestScore) {
         bestScore = score;
         bestPos = resolved;
+        bestMoveDist = moveDist;
+        bestOffset = offset;
       }
+    }
+
+    if (bestMoveDist < stepDist * 0.25 && tDist > 1.0) {
+      chaser.stuckTimer = (chaser.stuckTimer ?? 0) + dt;
+      if (chaser.stuckTimer > 0.2) {
+        chaser.wallFollowSign =
+          bestOffset !== 0 ? (bestOffset > 0 ? 1 : -1) : chaser.wallFollowSign === -1 ? 1 : -1;
+        chaser.wallFollowTimer = 0.65;
+        chaser.stuckTimer = 0;
+      }
+    } else {
+      chaser.stuckTimer = Math.max(0, (chaser.stuckTimer ?? 0) - dt * 2);
     }
 
     chaser.x = bestPos.x;

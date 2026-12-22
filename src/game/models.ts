@@ -2081,6 +2081,7 @@ export function buildChaserModel(
   brassBumpTex?: THREE.CanvasTexture,
   brassRoughTex?: THREE.CanvasTexture,
   eyeGlowTex?: THREE.CanvasTexture,
+  includeLight = false,
 ): {
   group: THREE.Group;
   headGroup: THREE.Group;
@@ -2089,7 +2090,7 @@ export function buildChaserModel(
   coreMat: THREE.MeshStandardMaterial;
   brassMats: THREE.MeshStandardMaterial[];
   eyeFlares: THREE.Sprite[];
-  faceLight: THREE.PointLight;
+  faceLight: THREE.PointLight | null;
 } {
   const group = new THREE.Group();
 
@@ -2332,9 +2333,12 @@ export function buildChaserModel(
     jawGroup.add(lf);
   }
 
-  const faceLight = new THREE.PointLight(glowHex, 1.05, 11.5, 1.8);
-  faceLight.position.set(0, 0.34, -0.45);
-  headGroup.add(faceLight);
+  let faceLight: THREE.PointLight | null = null;
+  if (includeLight) {
+    faceLight = new THREE.PointLight(glowHex, 1.05, 11.5, 1.8);
+    faceLight.position.set(0, 0.34, -0.45);
+    headGroup.add(faceLight);
+  }
 
   // 4. Flared Shoulder Prongs
   const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.13, 0.12, 12), tarnishedMat);
@@ -3428,6 +3432,10 @@ export function buildSpaceshipArchitectureShell(
     braceInst.computeBoundingSphere();
     sconceInst.computeBoundingSphere();
     strutInst.computeBoundingSphere();
+    colInst.matrixAutoUpdate = false;
+    braceInst.matrixAutoUpdate = false;
+    sconceInst.matrixAutoUpdate = false;
+    strutInst.matrixAutoUpdate = false;
     scene.add(colInst);
     scene.add(braceInst);
     scene.add(sconceInst);
@@ -3450,6 +3458,7 @@ export function buildSpaceshipArchitectureShell(
   }
   trayInst.instanceMatrix.needsUpdate = true;
   trayInst.computeBoundingSphere();
+  trayInst.matrixAutoUpdate = false;
   scene.add(trayInst);
 
   // Colored Coolant, O2, Fuel & Power Overhead Pipe Runs (span full 360m x 280m ship corridors)
@@ -3476,6 +3485,8 @@ export function buildSpaceshipArchitectureShell(
     const mesh = new THREE.Mesh(pipeGeo, pipeMat);
     mesh.position.set(ps.x, ps.y, 0);
     mesh.scale.set(ps.radius, ps.radius, 1);
+    mesh.updateMatrix();
+    mesh.matrixAutoUpdate = false;
     scene.add(mesh);
   }
 
@@ -3497,6 +3508,7 @@ export function buildSpaceshipArchitectureShell(
   }
   crossInst.instanceMatrix.needsUpdate = true;
   crossInst.computeBoundingSphere();
+  crossInst.matrixAutoUpdate = false;
   scene.add(crossInst);
 
   // 3. Torn Overhead Junction Boxes with Random Dangling Colored Wire Bundles across every wing

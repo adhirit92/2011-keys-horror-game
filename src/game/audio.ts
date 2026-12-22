@@ -81,32 +81,38 @@ export class GameAudio {
 
   private getVoiceCommsInput(ctx: AudioContext): AudioNode {
     if (!this.voiceCommsIn || !this.voiceGain) {
-      // Warm tactical headset radio chain (gentle low-cut + vocal presence + smooth compressor)
+      // Studio-grade warm tactical headset voice chain (preserves deep baritone warmth & crisp consonant clarity)
       const hp = ctx.createBiquadFilter();
       hp.type = 'highpass';
-      hp.frequency.value = 145;
+      hp.frequency.value = 75;
+
+      const warmth = ctx.createBiquadFilter();
+      warmth.type = 'lowshelf';
+      warmth.frequency.value = 190;
+      warmth.gain.value = 1.6;
 
       const presence = ctx.createBiquadFilter();
       presence.type = 'peaking';
-      presence.frequency.value = 1350;
-      presence.Q.value = 0.9;
-      presence.gain.value = 2.4;
+      presence.frequency.value = 2600;
+      presence.Q.value = 0.8;
+      presence.gain.value = 1.8;
 
       const lp = ctx.createBiquadFilter();
       lp.type = 'lowpass';
-      lp.frequency.value = 6400;
+      lp.frequency.value = 12000;
 
       const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -16;
+      comp.threshold.value = -18;
       comp.knee.value = 14;
-      comp.ratio.value = 3.2;
+      comp.ratio.value = 2.5;
       comp.attack.value = 0.008;
       comp.release.value = 0.14;
 
       const vGain = ctx.createGain();
-      vGain.gain.value = this.muted ? 0 : this.volumes.master * this.volumes.voice * 1.15;
+      vGain.gain.value = this.muted ? 0 : this.volumes.master * this.volumes.voice * 1.2;
 
-      hp.connect(presence);
+      hp.connect(warmth);
+      warmth.connect(presence);
       presence.connect(lp);
       lp.connect(comp);
       comp.connect(vGain);
@@ -184,6 +190,38 @@ export class GameAudio {
     noise.start(now);
   }
 
+  private speakWithBrowserVoice(text: string, tone: DialogTone): boolean {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
+      return false;
+    }
+    try {
+      const synth = window.speechSynthesis;
+      synth.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      const voices = synth.getVoices?.() ?? [];
+      if (voices.length > 0) {
+        const preferredNames =
+          tone === 'tape'
+            ? ['google us english', 'samantha', 'karen', 'daniel', 'natural', 'en-us', 'en_us']
+            : ['google uk english male', 'microsoft andrew', 'microsoft guy', 'daniel', 'alex', 'aaron', 'google us english', 'natural', 'en-us', 'en_us'];
+        let chosen = voices.find((v) =>
+          preferredNames.some((p) => v.name.toLowerCase().includes(p)),
+        );
+        if (!chosen) {
+          chosen = voices.find((v) => v.lang.toLowerCase().startsWith('en'));
+        }
+        if (chosen) utter.voice = chosen;
+      }
+      utter.rate = tone === 'urgent' ? 1.04 : tone === 'tape' ? 0.94 : 0.97;
+      utter.pitch = tone === 'tape' ? 0.96 : tone === 'urgent' ? 0.9 : 0.88;
+      utter.volume = this.muted ? 0 : Math.max(0, Math.min(1, this.volumes.master * this.volumes.voice));
+      synth.speak(utter);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private fetchHumanVoiceBytes(text: string, tone: DialogTone): Promise<ArrayBuffer | null> {
     if (typeof fetch === 'undefined') return Promise.resolve(null);
     const cacheKey = `${tone}|${text}`;
@@ -198,17 +236,6 @@ export class GameAudio {
           body: JSON.stringify({ text, tone }),
         });
         if (!res.ok) {
-          let errMsg = `Voice service error (${res.status})`;
-          try {
-            const payload = (await res.json()) as { error?: string };
-            if (payload?.error) errMsg = payload.error;
-          } catch {
-            // Keep HTTP status message
-          }
-          if (errMsg !== this.lastVoiceError) {
-            this.lastVoiceError = errMsg;
-            this.onVoiceError?.(errMsg);
-          }
           this.voiceFetchCache.delete(cacheKey);
           return null;
         }
@@ -266,7 +293,15 @@ export class GameAudio {
     reqId: number,
   ): Promise<void> {
     const bytes = await this.fetchHumanVoiceBytes(text, tone);
-    if (!bytes || reqId !== this.voiceSeq || this.muted) return;
+    if (reqId !== this.voiceSeq || this.muted) return;
+    if (!bytes) {
+      const spoke = this.speakWithBrowserVoice(text, tone);
+      if (!spoke && 'Voice unavailable' !== this.lastVoiceError) {
+        this.lastVoiceError = 'Voice unavailable';
+        this.onVoiceError?.('Voice synthesis unavailable in this browser.');
+      }
+      return;
+    }
 
     const ctx = this.ensureContext(true);
     if (ctx) {
@@ -342,6 +377,13 @@ export class GameAudio {
     if (this.activeVoiceUrl && typeof URL !== 'undefined') {
       URL.revokeObjectURL(this.activeVoiceUrl);
       this.activeVoiceUrl = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore cancel errors
+      }
     }
   }
 

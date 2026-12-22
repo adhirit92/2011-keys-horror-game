@@ -60,6 +60,7 @@ import { isCoarseTouchDevice, PLATFORM_CONTROL_TABLE } from '../game/mobileContr
 import { AmongUsTaskModal } from './AmongUsTasks';
 import { BackpackPanel } from './BackpackPanel';
 import { MobileTouchControls } from './MobileTouchControls';
+import { VrMenuModal } from './VrMenuModal';
 import {
   BulbIcon,
   FlashlightIcon,
@@ -187,7 +188,7 @@ function makeDefaultPlayerHud(index: number): PlayerHudSnapshot {
   };
 }
 
-function StarshipTopMap({
+const StarshipTopMap = React.memo(function StarshipTopMap({
   hud,
   onlineStatus,
   compact = false,
@@ -440,7 +441,7 @@ function StarshipTopMap({
       )}
     </div>
   );
-}
+});
 
 export function GameShell() {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -466,6 +467,7 @@ export function GameShell() {
   const [muted, setMuted] = useState(false);
   const [showMixer, setShowMixer] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showVrMenu, setShowVrMenu] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'graphics' | 'platform' | 'audio' | 'builds'>('graphics');
   const [showStoryArchive, setShowStoryArchive] = useState(false);
   const [backpackOpen, setBackpackOpen] = useState(false);
@@ -486,7 +488,12 @@ export function GameShell() {
     resolutionScale: 1.0,
     platformMode: 'pc',
     touchControls: false,
-    fov: 72,
+    fov: 85,
+    lookSensitivity: 1.0,
+    vrTurnMode: 'smooth',
+    vrReachScale: 1.0,
+    vrShowRays: true,
+    vrVignette: true,
     masterVolume: 0.85,
     sfxVolume: 0.9,
     voiceVolume: 0.9,
@@ -727,13 +734,16 @@ export function GameShell() {
     };
     window.addEventListener('gamepadconnected', syncPads);
     window.addEventListener('gamepaddisconnected', syncPads);
-    const id = showSettings || settings.platformMode === 'console' ? window.setInterval(syncPads, 900) : null;
+    const id =
+      showSettings || showVrMenu || settings.platformMode === 'console' || settings.platformMode === 'vr'
+        ? window.setInterval(syncPads, 900)
+        : null;
     return () => {
       window.removeEventListener('gamepadconnected', syncPads);
       window.removeEventListener('gamepaddisconnected', syncPads);
       if (id !== null) window.clearInterval(id);
     };
-  }, [showSettings, settings.platformMode]);
+  }, [showSettings, showVrMenu, settings.platformMode]);
 
   const handleUpdateSettings = useCallback((patch: Partial<GameSettings>) => {
     const next = engineRef.current?.updateSettings(patch);
@@ -1111,6 +1121,15 @@ export function GameShell() {
                 >
                   <BookOpen className="w-3.5 h-3.5 text-amber-400" />
                   Story Logs ({hud.storyLogs.length})
+                </button>
+                <button
+                  type="button"
+                  data-testid="open-vr-menu-btn"
+                  onClick={() => setShowVrMenu(true)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#0b1020] border border-sky-500/55 hover:border-sky-300 text-xs font-mono-tabular text-sky-200 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Glasses className="w-3.5 h-3.5 text-sky-300" />
+                  VR Menu
                 </button>
                 <button
                   type="button"
@@ -1693,9 +1712,30 @@ export function GameShell() {
               <button
                 type="button"
                 tabIndex={-1}
+                data-testid="hud-vr-menu-btn"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  if (document.pointerLockElement) document.exitPointerLock?.();
+                  setShowVrMenu(true);
+                }}
+                aria-label="Open VR Menu"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-2 rounded-md border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  settings.platformMode === 'vr'
+                    ? 'bg-sky-500/25 border-sky-400 text-sky-100'
+                    : 'bg-[#080d1a]/88 border-slate-700 text-sky-300 hover:text-white hover:border-sky-400'
+                }`}
+              >
+                <Glasses className="w-4 h-4" />
+                <span className="hidden sm:inline">VR</span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
                 data-testid="hud-settings-btn"
                 onClick={(e) => {
                   e.currentTarget.blur();
+                  if (document.pointerLockElement) document.exitPointerLock?.();
                   setShowSettings(true);
                 }}
                 aria-label="Open Settings"
@@ -1737,8 +1777,8 @@ export function GameShell() {
             )}
           </div>
 
-          {/* VR Stereo Visor Frame when platformMode === 'vr' */}
-          {settings.platformMode === 'vr' && (
+          {/* VR Stereo Visor Frame when platformMode === 'vr' and vignette enabled */}
+          {settings.platformMode === 'vr' && settings.vrVignette && (
             <div
               data-testid="vr-hud-visor"
               aria-hidden="true"
@@ -2516,6 +2556,15 @@ export function GameShell() {
               </button>
               <button
                 type="button"
+                data-testid="pause-vr-menu-btn"
+                onClick={() => setShowVrMenu(true)}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-sky-500/20 border border-sky-400/60 hover:bg-sky-500/30 text-sky-100 font-medium text-sm cursor-pointer"
+              >
+                <Glasses className="w-4 h-4 text-sky-300" />
+                VR Headset &amp; Hand Menu
+              </button>
+              <button
+                type="button"
                 data-testid="pause-settings-btn"
                 onClick={() => setShowSettings(true)}
                 className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-slate-800 hover:bg-slate-700 text-sky-200 font-medium text-sm cursor-pointer"
@@ -2786,20 +2835,77 @@ export function GameShell() {
                     </div>
                   </div>
 
-                  <label className="block p-3 rounded border border-slate-800 bg-[#070b15]">
-                    <div className="flex items-center justify-between font-mono-tabular text-slate-200 mb-1.5">
-                      <span>Field of View (FOV)</span>
+                  <div className="p-3 rounded border border-slate-800 bg-[#070b15] space-y-2">
+                    <div className="flex items-center justify-between font-mono-tabular text-slate-200">
+                      <label htmlFor="setting-fov-slider">Field of View (FOV)</label>
                       <span className="font-bold text-sky-300 tabular-nums">{settings.fov}°</span>
                     </div>
                     <input
+                      id="setting-fov-slider"
+                      data-testid="setting-fov-slider"
                       type="range"
-                      min={60}
-                      max={105}
+                      min={65}
+                      max={115}
+                      step={1}
                       value={settings.fov}
                       onChange={(e) => handleUpdateSettings({ fov: Number(e.target.value) })}
-                      className="w-full"
+                      className="w-full accent-sky-400 cursor-pointer"
                     />
-                  </label>
+                    <div className="grid grid-cols-4 gap-1.5 text-[11px] font-mono-tabular">
+                      {[75, 85, 98, 110].map((presetFov) => (
+                        <button
+                          key={presetFov}
+                          type="button"
+                          onClick={() => handleUpdateSettings({ fov: presetFov })}
+                          className={`py-1 rounded border font-bold cursor-pointer whitespace-nowrap ${
+                            settings.fov === presetFov
+                              ? 'bg-sky-500 border-sky-300 text-slate-950'
+                              : 'bg-[#0b1222] border-slate-700 text-slate-300 hover:border-sky-400/60'
+                          }`}
+                        >
+                          {presetFov}°
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded border border-slate-800 bg-[#070b15] space-y-2">
+                    <div className="flex items-center justify-between font-mono-tabular text-slate-200">
+                      <label htmlFor="setting-sensitivity-slider">Look &amp; Turn Sensitivity</label>
+                      <span className="font-bold text-sky-300 tabular-nums">
+                        {settings.lookSensitivity.toFixed(2)}x
+                      </span>
+                    </div>
+                    <input
+                      id="setting-sensitivity-slider"
+                      data-testid="setting-sensitivity-slider"
+                      type="range"
+                      min={0.25}
+                      max={2.5}
+                      step={0.05}
+                      value={settings.lookSensitivity}
+                      onChange={(e) =>
+                        handleUpdateSettings({ lookSensitivity: Number(e.target.value) })
+                      }
+                      className="w-full accent-sky-400 cursor-pointer"
+                    />
+                    <div className="grid grid-cols-4 gap-1.5 text-[11px] font-mono-tabular">
+                      {[0.6, 1.0, 1.5, 2.0].map((presetSens) => (
+                        <button
+                          key={presetSens}
+                          type="button"
+                          onClick={() => handleUpdateSettings({ lookSensitivity: presetSens })}
+                          className={`py-1 rounded border font-bold cursor-pointer whitespace-nowrap ${
+                            Math.abs(settings.lookSensitivity - presetSens) < 0.03
+                              ? 'bg-sky-500 border-sky-300 text-slate-950'
+                              : 'bg-[#0b1222] border-slate-700 text-slate-300 hover:border-sky-400/60'
+                          }`}
+                        >
+                          {presetSens.toFixed(1)}x
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -3199,6 +3305,38 @@ export function GameShell() {
           </div>
         </div>
       )}
+
+      <VrMenuModal
+        open={showVrMenu}
+        phase={phase}
+        settings={settings}
+        hud={hud}
+        vrSupported={vrSupported}
+        vrFreeHand={vrFreeHand}
+        vrActiveHand={vrActiveHand}
+        gamepadCount={gamepadCount}
+        vrMessage={vrMessage}
+        onClose={() => setShowVrMenu(false)}
+        onLaunchVr={handleLaunchVr}
+        onUpdateSettings={handleUpdateSettings}
+        onToggleFreeHand={() => {
+          const next = engineRef.current?.toggleVrFreeHandMode();
+          if (typeof next === 'boolean') setVrFreeHand(next);
+        }}
+        onCycleActiveHand={() => {
+          const next = engineRef.current?.cycleVrActiveHand();
+          if (next) setVrActiveHand(next);
+        }}
+        onRecenterHands={() => {
+          engineRef.current?.recenterVrHands();
+        }}
+        onToggleTorch={() => {
+          engineRef.current?.toggleFlashlight(0);
+        }}
+        onTriggerGrab={(hand) => {
+          engineRef.current?.triggerVrGrab(hand);
+        }}
+      />
 
       <OfflineIndicator />
     </div>
